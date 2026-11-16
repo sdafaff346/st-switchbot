@@ -37,6 +37,7 @@ const defaultSettings = Object.freeze({
     bridgePrompt: DEFAULT_BRIDGE_PROMPT,
     lastTab: 'card',
     knownNames: {},
+    avatarAliases: {},
 });
 
 let busy = false;
@@ -63,6 +64,7 @@ function getSettings() {
         if (!Object.hasOwn(s, key)) s[key] = structuredClone(defaultSettings[key]);
     }
     if (!s.knownNames || typeof s.knownNames !== 'object' || Array.isArray(s.knownNames)) s.knownNames = {};
+    if (!s.avatarAliases || typeof s.avatarAliases !== 'object' || Array.isArray(s.avatarAliases)) s.avatarAliases = {};
     return s;
 }
 
@@ -205,14 +207,56 @@ function makeHeader(metadata) {
     return { chat_metadata: metadata, user_name: 'unused', character_name: 'unused' };
 }
 
+// Messages moved between cards remember who wrote them (extra.solo_switch_name), because ST renames
+// every AI message in a card's chats when that card is renamed.
+const NAME_TAG = 'solo_switch_name';
+
 function withAvatar(messages, avatar) {
-    if (!getSettings().keepAvatars) return messages;
-    const url = thumb(avatar);
-    if (!url) return messages;
+    const url = getSettings().keepAvatars ? thumb(avatar) : '';
     for (const m of messages) {
-        if (m && !m.is_user && !m.is_system && !m.force_avatar) m.force_avatar = url;
+        if (!m || m.is_user || m.is_system) continue;
+        if (typeof m.name === 'string' && m.name) {
+            m.extra = (m.extra && typeof m.extra === 'object') ? m.extra : {};
+            if (!m.extra[NAME_TAG]) m.extra[NAME_TAG] = m.name;
+        }
+        if (url && !m.force_avatar) m.force_avatar = url;
     }
     return messages;
+}
+
+function avatarFileFromUrl(url) {
+    try {
+        return new URL(String(url), 'http://localhost/').searchParams.get('file');
+    } catch {
+        return null;
+    }
+}
+
+/** Moved messages point at a card's picture by file name; follow renames so they never show a broken image. */
+function fixStaleAvatars() {
+    const aliases = getSettings().avatarAliases;
+    if (!aliases || !Object.keys(aliases).length) return;
+    const c = ctx();
+    const chatId = c.getCurrentChatId();
+    let changed = false;
+    c.chat.forEach((m, i) => {
+        if (!m?.force_avatar) return;
+        const file = avatarFileFromUrl(m.force_avatar);
+        if (!file || !aliases[file]) return;
+        let target = file;
+        for (let hop = 0; hop < 10 && aliases[target]; hop++) target = aliases[target];
+        const url = thumb(target);
+        if (!url || target === file) return;
+        m.force_avatar = url;
+        const img = document.querySelector(`#chat .mes[mesid="${i}"] .avatar img`);
+        if (img) img.src = url;
+        changed = true;
+    });
+    if (changed) {
+        setTimeout(() => {
+            if (ctx().getCurrentChatId() === chatId) ctx().saveChat();
+        }, 300);
+    }
 }
 
 async function fetchChatFile(character, fileName) {
@@ -945,17 +989,28 @@ function registerCommands() {
 // ---------- init ----------
 
 function onCharacterRenamed(oldAvatar, newAvatar) {
+    if (!oldAvatar || !newAvatar || oldAvatar === newAvatar) return;
     const s = getSettings();
-    if (oldAvatar && newAvatar && s.knownNames[oldAvatar]) {
+    if (s.knownNames[oldAvatar]) {
         s.knownNames[newAvatar] = s.knownNames[oldAvatar];
         delete s.knownNames[oldAvatar];
-        ctx().saveSettingsDebounced();
     }
+    s.avatarAliases[oldAvatar] = newAvatar;
+    delete s.avatarAliases[newAvatar];
+    const keys = Object.keys(s.avatarAliases);
+    for (const key of keys.slice(0, Math.max(0, keys.length - 200))) delete s.avatarAliases[key];
+    ctx().saveSettingsDebounced();
 }
 
 /** ST rewrites the renamed card's past chats; keep our references to that card correct. */
 function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
-    const meta = Array.isArray(chatData) ? chatData[0]?.chat_metadata?.[MODULE_NAME] : null;
+    if (!Array.isArray(chatData)) return;
+    // ST just renamed every AI message here; give moved messages their own author back.
+    for (const m of chatData) {
+        const original = m?.extra?.[NAME_TAG];
+        if (typeof original === 'string' && original && !m.is_user && !m.is_system) m.name = original;
+    }
+    const meta = chatData[0]?.chat_metadata?.[MODULE_NAME];
     if (!meta || meta.mode !== 'card') return;
     const renamed = ctx().characters.find(ch => ch?.avatar === newAvatar);
     if (meta.soloAvatar === oldAvatar) {
@@ -985,7 +1040,10 @@ function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
         registerCommands();
         refreshAll();
     });
-    on(ev.CHAT_CHANGED, () => refreshAll());
+    on(ev.CHAT_CHANGED, () => {
+        refreshAll();
+        fixStaleAvatars();
+    });
     on(ev.GENERATION_STARTED, (type) => { currentGenType = type ?? 'normal'; });
     on(ev.GENERATION_AFTER_COMMANDS, () => applyPrompt());
     on(ev.GENERATION_ENDED, () => { currentGenType = null; });
