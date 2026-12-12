@@ -582,3 +582,137 @@ body.ssw-busy .ssw-chip-bar .ssw-chip-back {
     font-size: 0.85em;
     font-family: var(--monoFontFamily, monospace);
 }
+
+/* ---------- v1.2: notes, AI buttons, intrusion notice ---------- */
+
+.ssw-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.ssw-row-buttons {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.ssw .ssw-mini {
+    margin: 0;
+    padding: 3px 10px;
+    font-size: 0.85em;
+    width: auto;
+}
+
+.ssw .ssw-running {
+    border-color: var(--ssw-accent);
+    color: var(--ssw-accent);
+}
+
+.ssw .ssw-running i {
+    animation: ssw-spin 1.2s linear infinite;
+}
+
+.ssw-inline {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.ssw-inline .text_pole {
+    flex: 1 1 auto;
+    margin: 0;
+}
+
+.ssw-notes {
+    text-align: left;
+}
+
+.ssw-notes .text_pole {
+    width: 100%;
+    margin: 0;
+    box-sizing: border-box;
+}
+
+.ssw-notes textarea.text_pole {
+    resize: vertical;
+}
+
+.ssw-recap {
+    text-align: left;
+}
+
+.ssw-progress {
+    flex-direction: row;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    color: var(--ssw-text);
+}
+
+.ssw-chip-guest {
+    font-weight: 400;
+    color: var(--ssw-muted);
+}
+
+.ssw-chip-bar .ssw-chip-notes,
+.ssw-chip-warn button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 4px 10px;
+    border: 1px solid var(--ssw-line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ssw-text);
+    font: inherit;
+    cursor: pointer;
+}
+
+.ssw-chip-bar .ssw-chip-notes:hover,
+.ssw-chip-warn button:hover {
+    background: var(--ssw-soft);
+}
+
+.ssw-chip-warn {
+    padding-left: 12px;
+    border-color: color-mix(in srgb, var(--ssw-warn) 60%, transparent);
+}
+
+.ssw-chip-warn > i {
+    color: var(--ssw-warn);
+}
+
+.ssw-chip-warn > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+body.ssw-busy .ssw-chip-bar .ssw-chip-notes {
+    opacity: 0.5;
+    pointer-events: none;
+}
+
+@keyframes ssw-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (max-width: 600px) {
+    .ssw-chip-bar .ssw-chip-notes span {
+        display: none;
+    }
+}
+
+/* v1.3: link with 코끼리를 생각하지마 */
+.ssw-settings .ssw-elephant-state { display: block; margin: -2px 0 6px 28px; }
+.ssw-settings .ssw-elephant-state:empty { display: none; }
+.ssw-warn-text { color: var(--warning, #e0a63b); }
+.ssw .ssw-elephant { margin-top: 2px; }

@@ -6,14 +6,32 @@ import { STRINGS, LANG_LABELS } from './i18n.js';
 
 const MODULE_NAME = 'solo_switch';
 const PROMPT_KEY = 'solo_switch_prompt';
+// Second, deeper prompt: the notes/profile and memory of the 1:1 character (two-tier placement).
+const PROFILE_KEY = 'solo_switch_profile';
 const LOG = '[SoloSwitch]';
 const LOADED_FLAG = Symbol.for('solo_switch.loaded');
 const MAX_LIST = 300;
 
+// Defaults of v1.1.x, kept to upgrade settings that were never edited.
+const OLD_FOCUS_PROMPT = '[OOC: Private one-on-one scene. From now on, only {{focus}} is present with {{user}}. '
+    + 'Other characters from the cast do not appear, speak, act, or get narrated unless {{user}} explicitly brings them in; '
+    + 'this overrides any other instruction that puts the rest of the cast into the scene. '
+    + 'Write only {{focus}}\'s dialogue, actions, and perspective, true to {{focus}}\'s established personality, voice, and relationship with {{user}}. '
+    + 'Keep full continuity with earlier events, and keep writing in the same language as the story so far.]';
+
+const OLD_BRIDGE_PROMPT = '[OOC: The earlier messages in this chat come from a story with several characters. '
+    + 'From now on, the story continues as a one-on-one between {{user}} and {{char}}. '
+    + 'Other characters from that story are not present unless {{user}} explicitly brings them in. '
+    + 'Keep full continuity with earlier events, and keep writing in the same language as the story so far.]';
+
+// v1.2: knowledge boundary, no writing for others, own voice (see docs/CHECKLIST.md for the sources).
 const DEFAULT_FOCUS_PROMPT = '[OOC: Private one-on-one scene. From now on, only {{focus}} is present with {{user}}. '
     + 'Other characters from the cast do not appear, speak, act, or get narrated unless {{user}} explicitly brings them in; '
     + 'this overrides any other instruction that puts the rest of the cast into the scene. '
     + 'Write only {{focus}}\'s dialogue, actions, and perspective, true to {{focus}}\'s established personality, voice, and relationship with {{user}}. '
+    + 'Earlier lines by other characters are context only: never continue or write their dialogue, actions, or thoughts. '
+    + '{{focus}} only knows what {{focus}} witnessed or was told; events from scenes {{focus}} was absent from stay unknown to {{focus}} unless someone told them. '
+    + 'Keep {{focus}}\'s own distinct speech habits and attitude, even if the group scenes had softened them. '
     + 'Keep full continuity with earlier events, and keep writing in the same language as the story so far.]';
 
 const NOTE_LINE = 'Additional notes about {{focus}}: {{note}}';
@@ -21,9 +39,23 @@ const NOTE_LINE = 'Additional notes about {{focus}}: {{note}}';
 const DEFAULT_BRIDGE_PROMPT = '[OOC: The earlier messages in this chat come from a story with several characters. '
     + 'From now on, the story continues as a one-on-one between {{user}} and {{char}}. '
     + 'Other characters from that story are not present unless {{user}} explicitly brings them in. '
+    + '{{char}} only knows what {{char}} witnessed or was told; events from scenes {{char}} was absent from stay unknown to {{char}} unless someone told them. '
+    + 'Keep {{char}}\'s own distinct speech habits and attitude, even if the group scenes had softened them. '
     + 'Keep full continuity with earlier events, and keep writing in the same language as the story so far.]';
 
+// Shown for a few replies after going back to the multi-character bot.
+const DEFAULT_REENTRY_PROMPT = '[OOC: The private scene between {{focus}} and {{user}} has ended and the rest of the cast is back. '
+    + 'The other characters did not witness that private scene; they only know what {{focus}} or {{user}} chooses to tell them. '
+    + 'Continue the group story with full continuity, in the same language as the story so far.]';
+
+const RECAP_LINE = 'What happened in that private scene (known only to {{focus}} and {{user}}):\n{{recap}}';
+
+const GUEST_LINE = '[OOC: {{guest}} has joined the scene for now because {{user}} brought them in. '
+    + '{{guest}} may speak and act until they leave; {{focus}} stays the main character.]';
+
 // Generation types that must not receive the instruction (background calls of other extensions, impersonation).
+// SillyTavern up to 1.19.1 ignores the filter callback of setExtensionPrompt for in-chat prompts,
+// so the text itself is emptied for these generations (see applyPrompt) and the filter is kept for newer versions.
 const SKIP_GEN_TYPES = new Set(['quiet', 'impersonate']);
 
 const defaultSettings = Object.freeze({
@@ -35,13 +67,28 @@ const defaultSettings = Object.freeze({
     depth: 1,
     focusPrompt: DEFAULT_FOCUS_PROMPT,
     bridgePrompt: DEFAULT_BRIDGE_PROMPT,
+    reentryNote: true,
+    reentryCount: 3,
+    reentryPrompt: DEFAULT_REENTRY_PROMPT,
+    profileDepth: 4,
+    detectIntrusion: true,
+    elephantLink: true,
     lastTab: 'card',
     knownNames: {},
     avatarAliases: {},
+    chatAliases: {},
 });
+
+const MAX_ALIASES = 200;
+const MAX_NOTE = 6000;
+// Generation types that count as a reply for the re-entry countdown.
+const REPLY_GEN_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 
 let busy = false;
 let currentGenType = null;
+let countingReply = false;
+/** @type {{chatId: string, mesId: number, name: string}|null} another cast member seems to talk in the last reply */
+let intrusion = null;
 
 // ---------- basics ----------
 
@@ -63,8 +110,12 @@ function getSettings() {
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(s, key)) s[key] = structuredClone(defaultSettings[key]);
     }
-    if (!s.knownNames || typeof s.knownNames !== 'object' || Array.isArray(s.knownNames)) s.knownNames = {};
-    if (!s.avatarAliases || typeof s.avatarAliases !== 'object' || Array.isArray(s.avatarAliases)) s.avatarAliases = {};
+    for (const key of ['knownNames', 'avatarAliases', 'chatAliases']) {
+        if (!s[key] || typeof s[key] !== 'object' || Array.isArray(s[key])) s[key] = {};
+    }
+    // Upgrade the instructions only when they are still the old defaults; edited ones are kept.
+    if (s.focusPrompt === OLD_FOCUS_PROMPT) s.focusPrompt = DEFAULT_FOCUS_PROMPT;
+    if (s.bridgePrompt === OLD_BRIDGE_PROMPT) s.bridgePrompt = DEFAULT_BRIDGE_PROMPT;
     return s;
 }
 
@@ -150,6 +201,30 @@ function busyReason() {
     return '';
 }
 
+/** '' when no memory job of 코끼리를 생각하지마 could write the same chat files while chats are copied, merged or trimmed. */
+function elephantWait() {
+    if (!getSettings().elephantLink || !elephantApi()) return '';
+    return elephantBusy() || elephantBackgroundRunning() ? t('err_elephant_busy') : '';
+}
+
+/** Blocks the screen while chats are copied, so nothing else can switch the chat halfway (ST 1.17+). */
+function showLoader() {
+    try {
+        const loader = ctx().loader;
+        if (typeof loader?.show !== 'function') return null;
+        return loader.show({
+            blocking: true,
+            toastMode: loader.ToastMode?.STATIC ?? 'static',
+            slug: 'solo_switch',
+            title: t('title'),
+            message: t('working'),
+        });
+    } catch (err) {
+        console.warn(LOG, 'loader failed', err);
+        return null;
+    }
+}
+
 /** Runs one switch operation at a time and keeps the UI in sync afterwards. */
 async function exclusive(fn) {
     if (busy) {
@@ -158,12 +233,14 @@ async function exclusive(fn) {
     }
     busy = true;
     document.body.classList.add('ssw-busy');
+    const loading = showLoader();
     try {
         await fn();
     } catch (err) {
         console.error(LOG, err);
         toastr.error(t('err_save'));
     } finally {
+        try { await loading?.hide(); } catch { /* ignore */ }
         busy = false;
         document.body.classList.remove('ssw-busy');
         refreshAll();
@@ -181,6 +258,36 @@ function getState() {
     return null;
 }
 
+/** Re-entry note left after going back to the multi-character bot (mode 'reentry'). */
+function getReentry() {
+    const meta = ctx().chatMetadata?.[MODULE_NAME];
+    if (!meta || meta.mode !== 'reentry') return null;
+    if (typeof meta.name !== 'string' || !meta.name.trim() || !(Number(meta.left) > 0)) return null;
+    return meta;
+}
+
+function makeReentry(name, recap) {
+    const s = getSettings();
+    const count = Math.min(20, Math.max(0, Number(s.reentryCount) || 0));
+    if (!s.reentryNote || !count || !String(name ?? '').trim()) return null;
+    return { mode: 'reentry', name: String(name).trim(), left: count, recap: String(recap ?? '').slice(0, MAX_NOTE), createdAt: Date.now() };
+}
+
+/** The 1:1 character's name in either mode. */
+function focusName(st) {
+    return String((st?.mode === 'card' ? st.soloName : st?.name) ?? '').trim();
+}
+
+/** Counts a finished reply against the re-entry note, and removes it when used up. */
+function consumeReentry() {
+    const c = ctx();
+    const meta = getReentry();
+    if (!meta) return;
+    meta.left = Number(meta.left) - 1;
+    if (meta.left <= 0) delete c.chatMetadata[MODULE_NAME];
+    Promise.resolve(c.saveMetadata?.()).catch(err => console.warn(LOG, err));
+}
+
 function currentCharacter() {
     const c = ctx();
     if (c.groupId) return null;
@@ -188,10 +295,39 @@ function currentCharacter() {
     return c.characters[c.characterId] ?? null;
 }
 
+/** Follows card renames recorded by onCharacterRenamed. */
+function resolveAvatar(avatar) {
+    const aliases = getSettings().avatarAliases;
+    let target = avatar;
+    for (let hop = 0; hop < 10 && target && aliases[target]; hop++) target = aliases[target];
+    return target;
+}
+
+function chatAliasKey(avatar, file) {
+    return `${avatar}\n${file}`;
+}
+
+/** Possible current names of a chat file, newest first, following chat renames (ST 1.18+). */
+function chatFileCandidates(avatars, file) {
+    const aliases = getSettings().chatAliases;
+    const found = [];
+    let current = file;
+    for (let hop = 0; hop < 10; hop++) {
+        const next = avatars.map(a => aliases[chatAliasKey(a, current)]).find(Boolean);
+        if (!next || next === current || found.includes(next)) break;
+        found.unshift(next);
+        current = next;
+    }
+    return [...found, file];
+}
+
 function findOriginIndex(st) {
     const list = ctx().characters;
     const byAvatar = list.findIndex(ch => ch?.avatar === st.originAvatar);
     if (byAvatar >= 0) return byAvatar;
+    const renamed = resolveAvatar(st.originAvatar);
+    const byAlias = renamed && renamed !== st.originAvatar ? list.findIndex(ch => ch?.avatar === renamed) : -1;
+    if (byAlias >= 0) return byAlias;
     const byName = list.map((ch, i) => (ch?.name === st.originName ? i : -1)).filter(i => i >= 0);
     return byName.length === 1 ? byName[0] : -1;
 }
@@ -243,8 +379,7 @@ function fixStaleAvatars() {
         if (!m?.force_avatar) return;
         const file = avatarFileFromUrl(m.force_avatar);
         if (!file || !aliases[file]) return;
-        let target = file;
-        for (let hop = 0; hop < 10 && aliases[target]; hop++) target = aliases[target];
+        const target = resolveAvatar(file);
         const url = thumb(target);
         if (!url || target === file) return;
         m.force_avatar = url;
@@ -312,8 +447,16 @@ function newFileName(...parts) {
 /** Switch the UI to a given character and chat file. */
 async function openChatOf(charIndex, fileName) {
     const c = ctx();
-    const target = c.characters[charIndex];
+    let target = c.characters[charIndex];
     if (!target) return false;
+    // With lazy loading (performance.lazyLoadCharacters), selecting a card first reloads it from the
+    // server, which would replace the chat name set below. Load it fully before setting the chat.
+    if (target.shallow && typeof c.getOneCharacter === 'function') {
+        const avatar = target.avatar;
+        await c.getOneCharacter(avatar);
+        target = ctx().characters[charIndex];
+        if (!target || target.avatar !== avatar) return false;
+    }
     target.chat = fileName; // the first load already reads our file
     await c.selectCharacterById(charIndex);
     if (String(ctx().characterId) !== String(charIndex)) return false;
@@ -331,19 +474,60 @@ function rememberName(avatar, name) {
 
 // ---------- prompt injection ----------
 
+function fill(text, vars) {
+    let out = String(text ?? '');
+    for (const [k, v] of Object.entries(vars)) out = out.split(`{{${k}}}`).join(String(v ?? ''));
+    return out;
+}
+
+/** True when the user's focus instruction places the note itself with {{note}} (older custom prompts). */
+function noteInline(s) {
+    return String(s.focusPrompt || '').includes('{{note}}');
+}
+
+/** Short instruction placed near the end (depth setting). */
 function buildPromptText() {
     const s = getSettings();
     const st = getState();
+    let text = '';
     if (st?.mode === 'focus') {
-        let text = String(s.focusPrompt || DEFAULT_FOCUS_PROMPT);
+        text = String(s.focusPrompt || DEFAULT_FOCUS_PROMPT);
         const note = String(st.note ?? '').trim();
-        if (note && !text.includes('{{note}}')) text += '\n' + NOTE_LINE;
-        return text.split('{{focus}}').join(st.name.trim()).split('{{note}}').join(note);
+        text = fill(text, { focus: st.name.trim(), note });
+    } else if (st?.mode === 'card' && s.bridgeNote) {
+        text = String(s.bridgePrompt || DEFAULT_BRIDGE_PROMPT);
+    } else if (!st) {
+        const re = getReentry();
+        if (!re || !s.reentryNote) return '';
+        text = fill(s.reentryPrompt || DEFAULT_REENTRY_PROMPT, { focus: re.name });
+        const recap = String(re.recap ?? '').trim();
+        if (recap) text += '\n' + fill(RECAP_LINE, { focus: re.name, recap });
+        return text;
     }
-    if (st?.mode === 'card' && s.bridgeNote) {
-        return String(s.bridgePrompt || DEFAULT_BRIDGE_PROMPT);
-    }
-    return '';
+    const guest = String(st?.guest ?? '').trim();
+    if (text && guest) text += '\n' + fill(GUEST_LINE, { guest, focus: focusName(st) || '{{char}}' });
+    const elephant = buildElephantText(st);
+    if (elephant) text = text ? `${text}\n${elephant}` : elephant;
+    return text;
+}
+
+/** Notes/profile and memory of the 1:1 character, placed deeper than the instruction. */
+function buildProfileText() {
+    const s = getSettings();
+    const st = getState();
+    if (!st) return '';
+    const name = focusName(st);
+    const note = st.mode === 'focus' && noteInline(s) ? '' : String(st.note ?? '').trim();
+    const memory = String(st.memory ?? '').trim();
+    if (!name || (!note && !memory)) return '';
+    const parts = [`[OOC: Reference notes for ${name} in this one-on-one scene. They describe ${name} only and do not bring anyone else into the scene.`];
+    if (note) parts.push(fill(NOTE_LINE, { focus: name, note }));
+    if (memory) parts.push(`${name}'s memories from before this private scene, from ${name}'s point of view:\n${memory}`);
+    return parts.join('\n\n') + ']';
+}
+
+function promptAllowed() {
+    return !SKIP_GEN_TYPES.has(currentGenType);
 }
 
 function applyPrompt() {
@@ -351,17 +535,595 @@ function applyPrompt() {
         const depth = Math.min(100, Math.max(0, Number(getSettings().depth) || 0));
         const IN_CHAT = 1; // extension_prompt_types.IN_CHAT
         const SYSTEM = 0; // extension_prompt_roles.SYSTEM
-        const filter = () => !SKIP_GEN_TYPES.has(currentGenType);
-        ctx().setExtensionPrompt(PROMPT_KEY, buildPromptText(), IN_CHAT, depth, false, SYSTEM, filter);
+        const allowed = promptAllowed();
+        ctx().setExtensionPrompt(PROMPT_KEY, allowed ? buildPromptText() : '', IN_CHAT, depth, false, SYSTEM, promptAllowed);
+        const profileDepth = Math.min(100, Math.max(0, Number(getSettings().profileDepth) || 0));
+        ctx().setExtensionPrompt(PROFILE_KEY, allowed ? buildProfileText() : '', IN_CHAT, profileDepth, false, SYSTEM, promptAllowed);
     } catch (err) {
         console.warn(LOG, 'prompt update failed', err);
     }
+}
+
+// ---------- 코끼리를 생각하지마 (long-term memory extension) link ----------
+// Read only. Solo Switch reads that extension's memory through its public read API (globalThis.Elephant,
+// v2.6.5+, which hands out copies) and writes to it only through its own /lm-remember command, and only
+// when the user ticks that box. Without the extension, or with the link turned off, nothing here runs.
+
+const ELEPHANT_CHANGED = 'elephant:memoryChanged';
+const ELEPHANT_SECRET_CATS = new Set(['fact', 'note', 'item', 'character', 'thread']);
+const ELEPHANT_NOTE_MAX = 1500; // /lm-remember keeps at most this many characters
+const ELEPHANT_SOURCE = 14000; // characters of memory notes sent with an AI button
+
+function elephantApi() {
+    const api = globalThis.Elephant;
+    return api && typeof api.getMemory === 'function' ? api : null;
+}
+
+/** A copy of the open chat's memory, or null. */
+function elephantMemory() {
+    if (!getSettings().elephantLink) return null;
+    try {
+        const memory = elephantApi()?.getMemory();
+        return memory && typeof memory === 'object' ? memory : null;
+    } catch (err) {
+        console.warn(LOG, 'elephant memory not read', err);
+        return null;
+    }
+}
+
+function elephantBusy() {
+    try { return !!elephantApi()?.isBusy?.(); } catch { return false; }
+}
+
+/** A background compress of that extension is running on this device (its heartbeat in localStorage, under 15 s old). */
+function elephantBackgroundRunning() {
+    try {
+        const lock = JSON.parse(globalThis.localStorage?.getItem('lm_bg_lock') || 'null');
+        return !!lock && Date.now() - Number(lock.at || 0) < 15000;
+    } catch {
+        return false;
+    }
+}
+
+function normKey(name) {
+    return String(name ?? '').replace(/[(（][^)）]*[)）]/g, '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+}
+
+function memberNames(member) {
+    return [member?.name, ...(Array.isArray(member?.aliases) ? member.aliases : [])].map(x => String(x ?? '').trim()).filter(Boolean);
+}
+
+/** The cast member of the memory that one of the names belongs to. */
+function elephantMember(memory, names) {
+    const keys = new Set(names.map(normKey).filter(Boolean));
+    if (!keys.size) return null;
+    return (Array.isArray(memory?.cast) ? memory.cast : []).find(m => memberNames(m).some(n => keys.has(normKey(n)))) || null;
+}
+
+/** The character's name, the other names in the notes, and the names the memory knows them by. */
+function namesFor(name, note, memory) {
+    const base = [name, ...aliasesFromNote(note)].map(x => String(x ?? '').trim()).filter(Boolean);
+    const member = elephantMember(memory, base);
+    return [...new Set([...base, ...memberNames(member)])];
+}
+
+function mentions(text, names) {
+    const low = String(text ?? '').toLowerCase();
+    return names.some(n => n.length >= 2 && low.includes(n.toLowerCase()));
+}
+
+function tookPart(event, keys) {
+    return (Array.isArray(event?.characters) ? event.characters : []).some(n => keys.has(normKey(n)));
+}
+
+/** Open secrets of the memory split by whether the character is among the people who know them. */
+function elephantSecrets(memory, keys) {
+    const entries = Array.isArray(memory?.ledger?.entries) ? memory.ledger.entries : [];
+    const rank = (a, b) => (Number(!!b.pinned) - Number(!!a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0));
+    const known = [];
+    const unknown = [];
+    entries
+        .filter(e => e && e.status !== 'closed' && ELEPHANT_SECRET_CATS.has(e.cat) && Array.isArray(e.knownBy) && e.knownBy.length && String(e.key ?? '').trim())
+        .sort(rank)
+        .forEach(e => (e.knownBy.some(n => keys.has(normKey(n))) ? known : unknown).push(String(e.key).trim().slice(0, 80)));
+    return { known: known.slice(0, 6), unknown: unknown.slice(0, 8) };
+}
+
+/** How the character refers to themself and to the user, as the memory recorded it. */
+function elephantAddress(member) {
+    if (!member) return '';
+    const parts = [];
+    const self = String(member.self ?? '').trim();
+    if (self) parts.push(`calls themself "${self}"`);
+    const user = normKey(ctx().name1);
+    const calls = (Array.isArray(member.calls) ? member.calls : [])
+        .filter(c => c && String(c.term ?? '').trim() && !c.note && normKey(c.to) === user)
+        .sort((a, b) => (Number(!!b.manual) - Number(!!a.manual)) || ((b.last ?? -1) - (a.last ?? -1)));
+    if (calls[0]) parts.push(`calls {{user}} "${String(calls[0].term).trim()}"`);
+    return parts.join(' and ');
+}
+
+/**
+ * Lines that line the memory notes up with the 1:1 scene. They go with the 1:1 instruction, which sits
+ * nearer the end of the prompt than the memory notes, so the scene wins where the two differ.
+ */
+function buildElephantText(st) {
+    if (!st) return '';
+    const memory = elephantMemory();
+    if (!memory) return '';
+    const name = focusName(st);
+    if (!name) return '';
+    const names = namesFor(name, st.note, memory);
+    const keys = new Set(names.map(normKey).filter(Boolean));
+    const guest = String(st.guest ?? '').trim();
+    const lines = [];
+    if (String(memory.ledger?.scene?.present ?? '').trim()) {
+        lines.push(`- The "Present" list in those notes is from before this scene. Only ${name}${guest ? `, ${guest}` : ''} and {{user}} are here now.`);
+    }
+    const { known, unknown } = elephantSecrets(memory, keys);
+    if (unknown.length) lines.push(`- ${name} does not know these secrets; ${name} never acts on them or hints at them: ${unknown.join('; ')}.`);
+    if (known.length) lines.push(`- ${name} knows: ${known.join('; ')}.`);
+    const address = elephantAddress(elephantMember(memory, names));
+    if (address) lines.push(`- ${name} ${address}.`);
+    if (!lines.length) return '';
+    return `[OOC: The long-term memory notes describe the whole cast. In this one-on-one scene:\n${lines.join('\n')}]`;
+}
+
+/** Lowest depth at which that extension places its notes in the chat, when the 1:1 instruction would not come after them. */
+function elephantDepthClash() {
+    if (!getSettings().elephantLink || !elephantApi()) return null;
+    const es = ctx().extensionSettings?.long_memory;
+    if (!es || es.enabled === false || es.injectMode === 'macro') return null;
+    const depths = [es.anchorEnabled !== false ? es.anchorDepth : null, es.recallEnabled !== false ? es.recallDepth : null]
+        .filter(x => x !== null && x !== undefined && x !== '')
+        .map(Number)
+        .filter(Number.isFinite);
+    if (!depths.length) return null;
+    const lowest = Math.min(...depths);
+    return (Number(getSettings().depth) || 0) >= lowest ? lowest : null;
+}
+
+function cutFromEnd(lines, limit) {
+    const out = [];
+    let size = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (size + lines[i].length > limit && out.length) break;
+        out.unshift(lines[i]);
+        size += lines[i].length + 1;
+    }
+    return out;
+}
+
+function eventLine(e) {
+    const who = Array.isArray(e.characters) && e.characters.length ? ` (with: ${e.characters.join(', ')})` : '';
+    const when = String(e.when ?? '').trim();
+    const meaning = String(e.meaning ?? '').trim();
+    return `- ${when ? `[${when}] ` : ''}${String(e.text ?? '').trim()}${who}${meaning ? ` — ${meaning}` : ''}`;
+}
+
+/**
+ * What the memory knows, for the AI buttons. The chat itself may be mostly summarized and hidden there,
+ * so its notes reach further back than the chat text. 'memory': story so far, summaries, events with who
+ * took part, and who knows each secret. 'profile': what the notes say about this one character.
+ */
+function elephantSource(name, note, kind) {
+    const memory = elephantMemory();
+    if (!memory) return '';
+    const names = namesFor(name, note, memory);
+    const keys = new Set(names.map(normKey).filter(Boolean));
+    const member = elephantMember(memory, names);
+    const entries = Array.isArray(memory.ledger?.entries) ? memory.ledger.entries : [];
+    const events = (Array.isArray(memory.events) ? memory.events : []).filter(e => e && String(e.text ?? '').trim());
+    const parts = [];
+    if (kind === 'memory') {
+        const saga = String(memory.saga?.text ?? '').trim();
+        if (saga) parts.push(`Story so far:\n${saga.slice(-4000)}`);
+        const nodes = (Array.isArray(memory.timeline) ? memory.timeline : [])
+            .filter(n => n && String(n.text ?? '').trim())
+            .map(n => `- ${n.when ? `[${n.when}] ` : ''}${n.title ? `${n.title}: ` : ''}${String(n.text).trim()}`);
+        if (nodes.length) parts.push(`Summaries, oldest first:\n${cutFromEnd(nodes, 6000).join('\n')}`);
+        if (events.length) parts.push(`Events (only the people listed took part):\n${cutFromEnd(events.map(eventLine), 3000).join('\n')}`);
+        const secrets = entries.filter(e => e && e.status !== 'closed' && Array.isArray(e.knownBy) && e.knownBy.length && String(e.value ?? '').trim());
+        if (secrets.length) parts.push(`Secrets and who knows them:\n${secrets.slice(0, 20).map(e => `- ${e.key}: ${e.value} (known only by: ${e.knownBy.join(', ')})`).join('\n')}`);
+    } else {
+        if (member) {
+            const speech = String(member.speech ?? '').trim();
+            if (speech) parts.push(`Speech of ${member.name}: ${speech}`);
+            const address = elephantAddress(member).replace('{{user}}', ctx().name1 || 'the user');
+            if (address) parts.push(`${member.name} ${address}.`);
+            const quotes = speechFromMemory(member);
+            if (quotes.length) parts.push(`Lines ${member.name} said:\n${quotes.map(q => `- ${q}`).join('\n')}`);
+        }
+        const about = entries
+            .filter(e => e && e.status !== 'closed' && ['character', 'relation'].includes(e.cat) && mentions(`${e.key} ${e.value}`, names))
+            .slice(0, 15)
+            .map(e => `- ${e.key}: ${e.value}`);
+        if (about.length) parts.push(`Notes about ${name}:\n${about.join('\n')}`);
+        const own = events.filter(e => tookPart(e, keys)).map(eventLine);
+        if (own.length) parts.push(`Events ${name} took part in:\n${cutFromEnd(own, 2500).join('\n')}`);
+    }
+    if (!parts.length) return '';
+    return parts.join('\n\n').slice(-ELEPHANT_SOURCE);
+}
+
+/** Lines the memory saved for the character, pinned ones first, no AI call. */
+function speechFromMemory(member, max = 5) {
+    const quotes = (Array.isArray(member?.quotes) ? member.quotes : []).filter(q => q && String(q.text ?? '').trim());
+    const ordered = [...quotes.filter(q => q.pinned), ...quotes.filter(q => !q.pinned).reverse()];
+    const out = [];
+    for (const q of ordered) {
+        const text = String(q.text).trim().slice(0, 200);
+        if (!out.includes(text)) out.push(text);
+        if (out.length >= max) break;
+    }
+    return out;
+}
+
+/** The /lm-remember command of that extension, when it is there. */
+function elephantRememberCommand() {
+    if (!getSettings().elephantLink || !elephantApi()) return null;
+    const cmd = ctx().SlashCommandParser?.commands?.['lm-remember'];
+    return typeof cmd?.callback === 'function' ? cmd : null;
+}
+
+function countNotes() {
+    try {
+        return (elephantApi()?.getLedger?.() ?? []).filter(e => e?.cat === 'note').length;
+    } catch {
+        return 0;
+    }
+}
+
+/** Keeps the 1:1 summary in the open chat's memory as a "must remember" note, through the extension's own command. */
+async function rememberInElephant(name, recap) {
+    const cmd = elephantRememberCommand();
+    const body = String(recap ?? '').trim();
+    if (!cmd || !body) return false;
+    const head = t('elephant_note_head', { name, user: ctx().name1 || 'User' });
+    const text = `${head}\n${body}`.slice(0, ELEPHANT_NOTE_MAX);
+    const before = countNotes();
+    try {
+        // Called directly so the text is not read as slash-command syntax (pipes, macros).
+        await cmd.callback({}, text);
+    } catch (err) {
+        console.warn(LOG, 'elephant note failed', err);
+        toastr.warning(t('err_elephant_note'));
+        return false;
+    }
+    // The extension says itself when it could not take the note (busy, or the same note is there).
+    return countNotes() > before;
+}
+
+// ---------- AI helpers (only ever run when the user presses a button) ----------
+
+const MAX_SOURCE = 24000; // characters of chat text sent to the model
+
+const PROFILE_SYSTEM = 'You extract a profile of ONE character from role-play material in which several characters appear. '
+    + 'Include only information that clearly belongs to {{focus}}. Never attach another character\'s traits, lines, or events to {{focus}}; leave out anything uncertain. '
+    + 'Write in the same language as the material. Output plain text with exactly these sections and nothing else:\n'
+    + 'Basics: (age, look, job, abilities, goals, background)\n'
+    + 'Also called: (nicknames, surname, titles)\n'
+    + 'Personality and values:\n'
+    + 'Speech: (first person, sentence endings, verbal habits)\n'
+    + 'Relationships: ({{user}} first, then the others)\n'
+    + 'Key events: (in order)\n'
+    + 'When ..., {{focus}} ...: (3 to 5 lines in this form)\n'
+    + 'Other cast: (comma-separated names of the other characters, or none)\n'
+    + 'Keep it under about 300 words.';
+
+const MEMORY_SYSTEM = 'You write {{focus}}\'s own memory of a role-play story in which several characters appear. '
+    + 'Keep only what {{focus}} saw, did, or was told in the story. Leave out events from scenes {{focus}} was not present in, '
+    + 'unless the story shows that someone told {{focus}} about them. Do not mention that such events exist. '
+    + 'Output a bullet list of at most 25 short facts, oldest first, written about {{focus}} in the third person, '
+    + 'in the same language as the story. End with one line that starts with "Feelings now:" describing {{focus}}\'s current feelings toward {{user}}.';
+
+const RECAP_SYSTEM = 'Summarize what happened between {{focus}} and {{user}} in this private one-on-one scene. '
+    + 'Output at most 6 short bullets in the same language as the story, including changes in their relationship '
+    + 'and {{focus}}\'s feelings at the end. Output only the bullets.';
+
+function cleanReply(text) {
+    return String(text ?? '')
+        .replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
+        .trim();
+}
+
+function abortError() {
+    const err = new Error('cancelled');
+    err.name = 'AbortError';
+    return err;
+}
+
+/** Rejects as soon as the signal aborts, even when the request itself cannot be cancelled. */
+function abortable(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(abortError());
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(abortError());
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+}
+
+/**
+ * One side request to the model the user has connected.
+ * Chat Completion: the request goes straight to the backend with the current connection settings, so it
+ * fires no generation events: other extensions' interceptors, injected prompts and prompt-ready hooks
+ * (memory books, cast or direction notes) never mix into it, and it never counts as a chat reply.
+ * Other APIs: generateRaw, which skips interceptors and extension prompts.
+ */
+async function askModel(system, user, signal) {
+    const c = ctx();
+    const svc = c.ChatCompletionService;
+    if (c.mainApi === 'openai' && typeof svc?.presetToGeneratePayload === 'function' && typeof svc?.sendRequest === 'function') {
+        const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+        const model = typeof c.getChatCompletionModel === 'function' ? c.getChatCompletionModel() : undefined;
+        const payload = await svc.presetToGeneratePayload({}, {}, { messages, model, stream: false });
+        const res = await abortable(svc.sendRequest(payload, true, signal), signal);
+        return cleanReply(typeof res === 'string' ? res : res?.content);
+    }
+    if (typeof c.generateRaw !== 'function') throw new Error('generateRaw is missing');
+    return cleanReply(await abortable(c.generateRaw({ systemPrompt: system, prompt: user }), signal));
+}
+
+function plainText(text) {
+    return String(text ?? '')
+        .replace(/<(style|script)[\s\S]*?<\/\1>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+/** "Name: text" lines from the end of the list, up to limit characters. */
+function transcript(messages, limit = MAX_SOURCE) {
+    const lines = [];
+    let size = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        // Messages hidden by 코끼리를 생각하지마 after it summarized them are still part of the story.
+        if (!m || (m.is_system && !m.extra?.lm_hidden)) continue;
+        const text = plainText(m.mes);
+        if (!text) continue;
+        const line = `${m.name || (m.is_user ? ctx().name1 : '?')}: ${text}`;
+        if (size + line.length > limit && lines.length) break;
+        lines.unshift(line.length > limit ? line.slice(-limit) : line);
+        size += line.length + 1;
+    }
+    return lines.join('\n');
+}
+
+/** Full card data without changing the loaded character list (lazy-loaded cards have only a few fields). */
+async function loadCardData(avatar) {
+    const loaded = ctx().characters.find(ch => ch?.avatar === avatar);
+    if (loaded && !loaded.shallow) return loaded;
+    const res = await fetch('/api/characters/get', {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        body: JSON.stringify({ avatar_url: avatar }),
+    });
+    if (!res.ok) throw new Error(`get character failed: ${res.status}`);
+    return await res.json();
+}
+
+function cardField(card, key) {
+    return String(card?.[key] || card?.data?.[key] || '').trim();
+}
+
+/** Card whose cast the 1:1 character comes from: the open card, or the multi-bot card in card mode. */
+function sourceAvatar(st) {
+    if (st?.mode === 'card') {
+        const i = findOriginIndex(st);
+        return i >= 0 ? ctx().characters[i].avatar : null;
+    }
+    return currentCharacter()?.avatar ?? null;
+}
+
+/** Splits the "Other cast:" line off an extracted profile. */
+function splitCast(text) {
+    const lines = String(text).split('\n');
+    let cast = '';
+    const rest = lines.filter(line => {
+        const m = line.match(/^\s*[-*]?\s*\**Other cast\**\s*[:：]\s*(.*)$/i);
+        if (!m) return true;
+        cast = /^none\.?$/i.test(m[1].trim()) ? '' : m[1].trim();
+        return false;
+    });
+    return { note: rest.join('\n').trim(), cast };
+}
+
+async function extractProfile(name, avatar, signal, note = '') {
+    const c = ctx();
+    const card = avatar ? await loadCardData(avatar) : null;
+    const user = c.name1 || 'User';
+    const parts = [`Character to profile: ${name}`, `The user's character: ${user}`];
+    const fields = [['description', 'description'], ['personality', 'personality'], ['scenario', 'scenario'], ['mes_example', 'example_dialogue']];
+    for (const [key, tag] of fields) {
+        const value = plainText(cardField(card, key));
+        if (value) parts.push(`<${tag}>\n${value.slice(0, 12000)}\n</${tag}>`);
+    }
+    const notes = elephantSource(name, note, 'profile');
+    if (notes) parts.push(`<memory_notes>\nNotes a long-term memory extension keeps about this story.\n${notes}\n</memory_notes>`);
+    const chat = transcript(c.chat, MAX_SOURCE);
+    if (chat) parts.push(`<recent_chat>\n${chat}\n</recent_chat>`);
+    const reply = await askModel(fill(PROFILE_SYSTEM, { focus: name, user }), parts.join('\n\n'), signal);
+    if (!reply) throw new Error('empty reply');
+    return splitCast(reply);
+}
+
+async function makeMemory(name, signal, note = '') {
+    const c = ctx();
+    const user = c.name1 || 'User';
+    const chat = transcript(c.chat, MAX_SOURCE);
+    const notes = elephantSource(name, note, 'memory');
+    if (!chat && !notes) throw new Error('empty chat');
+    const parts = [`Character: ${name}`, `The user's character: ${user}`];
+    if (notes) {
+        parts.push(`<memory_notes>\nNotes a long-term memory extension keeps about the whole story, including parts no longer shown as messages. `
+            + `${name} witnessed only the events that list ${name}; a secret is known only by the people listed for it.\n${notes}\n</memory_notes>`);
+    }
+    if (chat) parts.push(`<story>\n${chat}\n</story>`);
+    const reply = await askModel(fill(MEMORY_SYSTEM, { focus: name, user }), parts.join('\n\n'), signal);
+    if (!reply) throw new Error('empty reply');
+    return reply;
+}
+
+async function makeRecap(name, messages, signal) {
+    const user = ctx().name1 || 'User';
+    const chat = transcript(messages, MAX_SOURCE);
+    if (!chat) return '';
+    const reply = await askModel(fill(RECAP_SYSTEM, { focus: name, user }), `<scene>\n${chat}\n</scene>`, signal);
+    if (!reply) throw new Error('empty reply');
+    return reply.slice(0, MAX_NOTE);
+}
+
+function escapeRegex(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Other names of the character, read from the "Also called:" line of the notes. */
+function aliasesFromNote(note) {
+    const m = String(note ?? '').match(/^\s*[-*]?\s*\**(?:Also called|다른 호칭|別名|别名)\**\s*[:：]\s*(.+)$/im);
+    if (!m) return [];
+    return m[1].split(/[,，、/]/).map(x => x.replace(/\(.*?\)/g, '').trim()).filter(x => x && x.length <= 30);
+}
+
+/** Lines of the card's example dialogue spoken by the character ("Name: ..."), no AI call. */
+function speechExamples(mesExample, names, max = 5) {
+    const heads = names.filter(Boolean).map(escapeRegex);
+    if (!heads.length) return [];
+    const re = new RegExp(`^\\s*(?:${heads.join('|')})\\s*[:：]\\s*(.+)$`);
+    const out = [];
+    for (const line of String(mesExample ?? '').split('\n')) {
+        const m = line.match(re);
+        const text = m?.[1]?.trim();
+        if (text && !out.includes(text)) out.push(text.slice(0, 200));
+        if (out.length >= max) break;
+    }
+    return out;
+}
+
+function isAbort(err) {
+    return err?.name === 'AbortError';
+}
+
+function reportAiError(err) {
+    if (isAbort(err)) return toastr.info(t('ai_cancelled'));
+    console.warn(LOG, 'AI request failed', err);
+    toastr.error(t('err_ai', { msg: String(err?.message ?? err).slice(0, 160) }));
+}
+
+/** Runs an AI task from a button; pressing the button again cancels it. Resolves to the result or null. */
+async function runAiButton(btn, task) {
+    if (btn._sswAbort) {
+        btn._sswAbort.abort();
+        return null;
+    }
+    const ctrl = new AbortController();
+    btn._sswAbort = ctrl;
+    const label = btn.querySelector('span');
+    const before = label?.textContent ?? '';
+    btn.classList.add('ssw-running');
+    if (label) label.textContent = t('ai_running');
+    try {
+        return await abortable(task(ctrl.signal), ctrl.signal);
+    } catch (err) {
+        reportAiError(err);
+        return null;
+    } finally {
+        btn._sswAbort = null;
+        btn.classList.remove('ssw-running');
+        if (label) label.textContent = before;
+    }
+}
+
+/** Shows a small waiting popup with a cancel button while an AI task runs. Cancelling rejects with AbortError. */
+async function withProgressPopup(message, task) {
+    const c = ctx();
+    const ctrl = new AbortController();
+    const root = document.createElement('div');
+    root.className = 'ssw ssw-progress';
+    root.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>${esc(message)}</span>`;
+    const popup = makePopup(root, c.POPUP_TYPE.TEXT, { okButton: false, cancelButton: t('btn_cancel') });
+    let done = false;
+    popup.show().then(() => { if (!done) ctrl.abort(); });
+    try {
+        return await abortable(task(ctrl.signal), ctrl.signal);
+    } finally {
+        done = true;
+        try { await popup.completeCancelled?.(); } catch { /* already closed */ }
+    }
+}
+
+// ---------- other cast members in a 1:1 reply (notice only, nothing is changed) ----------
+
+function castNames(st) {
+    const name = focusName(st);
+    const memory = elephantMemory();
+    const guest = String(st?.guest ?? '').trim();
+    const own = [...namesFor(name, st?.note, memory), ...(guest ? namesFor(guest, '', memory) : []), String(ctx().name1 ?? '').trim()];
+    const skip = new Set(own.filter(Boolean).map(normKey));
+    const listed = String(st?.cast ?? '').split(/[,，、\n]/).map(x => x.trim());
+    const avatar = st?.mode === 'card' ? resolveAvatar(st.originAvatar) : currentCharacter()?.avatar;
+    const known = Array.isArray(getSettings().knownNames[avatar]) ? getSettings().knownNames[avatar] : [];
+    // People the memory extension has met; one-letter names are left out, they match inside other words.
+    const remembered = (Array.isArray(memory?.cast) ? memory.cast : []).flatMap(m => (memberNames(m).some(n => skip.has(normKey(n))) ? [] : memberNames(m)))
+        .filter(n => n.length >= 2);
+    const out = [];
+    for (const n of [...listed, ...known, ...remembered]) {
+        if (!n || n.length > 40 || skip.has(normKey(n)) || out.includes(n)) continue;
+        out.push(n);
+        if (out.length >= 60) break;
+    }
+    return out;
+}
+
+/** Name of another cast member who seems to speak or act in the text, or ''. */
+function findIntruder(text, names) {
+    const body = plainText(text);
+    for (const name of names) {
+        const n = escapeRegex(name);
+        const patterns = [
+            new RegExp(`(?:^|\\n)[\\s*_>#"“「『【\\[(-]*${n}[\\s*_\\]】」』)]*[:：]`),
+            new RegExp(`${n}(?:이|가|은|는)?\\s*(?:말했|말한다|대답했|대답한다|외쳤|소리쳤|속삭였|중얼거렸|물었|묻는다)`),
+            new RegExp(`(?:^|[^\\p{L}])${n}\\s+(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|muttered|mutters)\\b`, 'iu'),
+            new RegExp(`${n}(?:は|が)?(?:言った|答えた|叫んだ|囁いた|呟いた|尋ねた)`),
+            new RegExp(`${n}(?:说|道|问道|喊道|低声说)`),
+        ];
+        if (patterns.some(re => re.test(body))) return name;
+    }
+    return '';
+}
+
+function checkIntrusion(mesId) {
+    const c = ctx();
+    const st = getState();
+    const before = intrusion;
+    intrusion = null;
+    if (st && getSettings().detectIntrusion && !SKIP_GEN_TYPES.has(currentGenType)) {
+        const id = Number(mesId);
+        const msg = c.chat[id];
+        if (msg && !msg.is_user && !msg.is_system && id === c.chat.length - 1) {
+            const name = findIntruder(msg.mes, castNames(st));
+            if (name) intrusion = { chatId: c.getCurrentChatId(), mesId: id, name };
+        }
+    }
+    if (before || intrusion) renderChip();
+}
+
+/** Asks for another reply as a new swipe, so the current one is kept. */
+function swipeLastReply() {
+    const btn = document.querySelector('#chat .mes.last_mes .swipe_right');
+    if (!btn) return toastr.info(t('intrusion_no_swipe'));
+    intrusion = null;
+    renderChip();
+    btn.click();
 }
 
 // ---------- status chip ----------
 
 function renderChip() {
     document.getElementById('solo_switch_chip')?.remove();
+    document.getElementById('solo_switch_warn')?.remove();
     const st = getState();
     if (!st || !getSettings().showChip) return;
     const sendForm = document.getElementById('send_form');
@@ -375,10 +1137,27 @@ function renderChip() {
     chip.className = 'ssw-chip-bar';
     chip.innerHTML = `
         ${isCard ? avatarHtml(me?.avatar, name, 'ssw-chip-avatar') : '<span class="ssw-chip-avatar ssw-chip-icon"><i class="fa-solid fa-comment-dots"></i></span>'}
-        <span class="ssw-chip-text"><b>1:1 · ${esc(name)}</b><small>${esc(t(isCard ? 'chip_card_hint' : 'chip_focus_hint'))}</small></span>
+        <span class="ssw-chip-text"><b>1:1 · ${esc(name)}${st.guest ? ` <span class="ssw-chip-guest">+ ${esc(st.guest)}</span>` : ''}</b><small>${esc(t(isCard ? 'chip_card_hint' : 'chip_focus_hint'))}</small></span>
+        <button type="button" class="ssw-chip-notes" title="${esc(t('notes_title'))}"><i class="fa-solid fa-sliders"></i><span>${esc(t('chip_notes'))}</span></button>
         <button type="button" class="ssw-chip-back" title="${esc(t('menu_back'))}"><i class="fa-solid fa-arrow-rotate-left"></i><span>${esc(t('chip_back'))}</span></button>`;
+    chip.querySelector('.ssw-chip-notes').addEventListener('click', () => openNotesDialog());
     chip.querySelector('.ssw-chip-back').addEventListener('click', () => openBackDialog());
+
     sendForm.parentElement.insertBefore(chip, sendForm);
+
+    const c = ctx();
+    if (intrusion && intrusion.chatId === c.getCurrentChatId() && intrusion.mesId === c.chat.length - 1) {
+        const warn = document.createElement('div');
+        warn.id = 'solo_switch_warn';
+        warn.className = 'ssw-chip-bar ssw-chip-warn';
+        warn.setAttribute('role', 'status');
+        warn.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i><span>${esc(t('intrusion_warn', { name: intrusion.name }))}</span>
+            <button type="button" class="ssw-chip-swipe"><i class="fa-solid fa-chevron-right"></i><span>${esc(t('intrusion_swipe'))}</span></button>
+            <button type="button" class="ssw-chip-dismiss" title="${esc(t('intrusion_dismiss'))}"><i class="fa-solid fa-xmark"></i></button>`;
+        warn.querySelector('.ssw-chip-swipe').addEventListener('click', () => swipeLastReply());
+        warn.querySelector('.ssw-chip-dismiss').addEventListener('click', () => { intrusion = null; renderChip(); });
+        sendForm.parentElement.insertBefore(warn, sendForm);
+    }
 }
 
 function renderStatus() {
@@ -396,13 +1175,18 @@ function renderStatus() {
         icon = 'fa-comment-dots';
         title = t('status_focus', { name: st.name });
         hint = t('status_focus_hint');
+    } else if (getReentry() && getSettings().reentryNote) {
+        const re = getReentry();
+        hint = t('status_reentry', { name: re.name, n: re.left });
     }
     box.classList.toggle('ssw-status-active', !!st);
     box.innerHTML = `<i class="fa-solid ${icon}"></i><div><b>${esc(title)}</b><small>${esc(hint)}</small></div>`;
     const startBtn = document.getElementById('solo_switch_btn_start');
     const backBtn = document.getElementById('solo_switch_btn_back');
+    const notesBtn = document.getElementById('solo_switch_btn_notes');
     if (startBtn) startBtn.hidden = !!st;
     if (backBtn) backBtn.hidden = !st;
+    if (notesBtn) notesBtn.hidden = !st;
 }
 
 function renderMenu() {
@@ -415,6 +1199,28 @@ function refreshAll() {
     try { renderChip(); } catch (err) { console.warn(LOG, err); }
     try { renderStatus(); } catch (err) { console.warn(LOG, err); }
     try { renderMenu(); } catch (err) { console.warn(LOG, err); }
+    try { renderElephantState(); } catch (err) { console.warn(LOG, err); }
+}
+
+/** One line under the link setting: whether the memory extension is there, and whether the 1:1 instruction comes after its notes. */
+function renderElephantState() {
+    const box = document.getElementById('solo_switch_elephant_state');
+    if (!box) return;
+    const api = elephantApi();
+    box.classList.remove('ssw-warn-text');
+    if (!getSettings().elephantLink) {
+        box.textContent = '';
+        return;
+    }
+    if (!api) {
+        box.textContent = t('elephant_none');
+        return;
+    }
+    const clash = elephantDepthClash();
+    box.textContent = clash === null
+        ? t('elephant_ready', { v: String(api.version ?? '') })
+        : t('elephant_depth', { n: clash, d: Math.max(0, clash - 1) });
+    box.classList.toggle('ssw-warn-text', clash !== null);
 }
 
 // ---------- popups ----------
@@ -542,8 +1348,12 @@ async function openStartDialog() {
             <label class="ssw-label" for="ssw_focus_name">${esc(t('focus_name'))}</label>
             <input id="ssw_focus_name" type="text" class="text_pole ssw-name" maxlength="80" autocomplete="off" placeholder="${esc(t('focus_name_ph'))}">
             ${names.length ? `<div class="ssw-chips"><span class="ssw-chips-label">${esc(t('recent_names'))}</span>${names.map(n => `<button type="button" class="ssw-namechip" data-name="${esc(n)}">${esc(n)}</button>`).join('')}</div>` : ''}
-            <label class="ssw-label" for="ssw_focus_note">${esc(t('focus_note'))} <span class="ssw-opt">${esc(t('focus_note_opt'))}</span></label>
-            <textarea id="ssw_focus_note" class="text_pole ssw-note" rows="3" maxlength="2000" placeholder="${esc(t('focus_note_ph'))}"></textarea>
+            <div class="ssw-label-row">
+                <label class="ssw-label" for="ssw_focus_note">${esc(t('focus_note'))} <span class="ssw-opt">${esc(t('focus_note_opt'))}</span></label>
+                <button type="button" class="menu_button menu_button_icon ssw-mini ssw-extract" title="${esc(t('extract_hint'))}"><i class="fa-solid fa-wand-magic-sparkles"></i><span>${esc(t('btn_extract'))}</span></button>
+            </div>
+            <textarea id="ssw_focus_note" class="text_pole ssw-note" rows="3" maxlength="${MAX_NOTE}" placeholder="${esc(t('focus_note_ph'))}"></textarea>
+            <small class="ssw-muted">${esc(t('extract_hint'))}</small>
         </div>`;
 
     const picker = buildCardPicker(cardCandidates(me.avatar), { onPick: () => popup?.completeAffirmative() });
@@ -568,6 +1378,20 @@ async function openStartDialog() {
         nameInput.value = b.dataset.name;
         nameInput.focus();
     }));
+    let extractedCast = '';
+    const extractBtn = root.querySelector('.ssw-extract');
+    extractBtn.addEventListener('click', async () => {
+        const name = nameInput.value.trim();
+        if (!name) {
+            toastr.warning(t('err_noname'));
+            return nameInput.focus();
+        }
+        const result = await runAiButton(extractBtn, signal => extractProfile(name, me.avatar, signal, noteInput.value));
+        if (!result) return;
+        noteInput.value = result.note.slice(0, MAX_NOTE);
+        extractedCast = result.cast;
+        toastr.success(t('ok_extract', { name }));
+    });
     showTab(tab);
 
     const validate = () => {
@@ -599,9 +1423,11 @@ async function openStartDialog() {
     if (late) return toastr.warning(late);
 
     if (tab === 'card') {
+        const wait = elephantWait();
+        if (wait) return toastr.warning(wait);
         await exclusive(() => startCardMode(picker.getSelected()));
     } else {
-        await exclusive(() => startFocusMode(nameInput.value.trim(), noteInput.value));
+        await exclusive(() => startFocusMode(nameInput.value.trim(), noteInput.value, extractedCast));
     }
 }
 
@@ -630,24 +1456,163 @@ async function startCardMode(soloIndex) {
     await ensureChatFolder(solo);
     await saveChatFile(solo, fileName, makeHeader(meta), messages);
 
+    rememberName(origin.avatar, solo.name);
     if (!await openChatOf(soloIndex, fileName)) return toastr.error(t('err_switch'));
     toastr.success(t('ok_card', { name: solo.name }));
 }
 
-async function startFocusMode(name, note) {
+async function startFocusMode(name, note, cast = '') {
     const c = ctx();
     const me = currentCharacter();
     if (!me) return;
     c.chatMetadata[MODULE_NAME] = {
         mode: 'focus',
         name: String(name).trim().slice(0, 80),
-        note: String(note ?? '').slice(0, 2000),
+        note: String(note ?? '').slice(0, MAX_NOTE),
+        cast: String(cast ?? '').slice(0, 500),
         startIndex: c.chat.length,
         createdAt: Date.now(),
     };
     await c.saveMetadata();
     rememberName(me.avatar, name);
     toastr.success(t('ok_focus', { name }));
+}
+
+// ---------- 1:1 notes (profile, memory, guest, switch) ----------
+
+async function openNotesDialog() {
+    const c = ctx();
+    const st = getState();
+    if (!st) return toastr.info(t('err_notsolo'));
+    const chatId = c.getCurrentChatId();
+    const isFocus = st.mode === 'focus';
+    let name = focusName(st);
+    const avatar = sourceAvatar(st);
+
+    const root = document.createElement('div');
+    root.className = 'ssw ssw-notes';
+    root.innerHTML = `
+        <div class="ssw-head">
+            <span class="ssw-head-avatar ssw-avatar-empty"><i class="fa-solid fa-sliders"></i></span>
+            <div class="ssw-head-text">
+                <div class="ssw-title">${esc(t('notes_title'))}</div>
+                <div class="ssw-sub">${esc(t('notes_sub', { name }))}</div>
+            </div>
+        </div>
+        ${isFocus ? `
+        <label class="ssw-label" for="ssw_n_name">${esc(t('notes_switch'))}</label>
+        <div class="ssw-inline">
+            <input id="ssw_n_name" type="text" class="text_pole" maxlength="80" autocomplete="off">
+            <button type="button" class="menu_button menu_button_icon ssw-mini ssw-n-switch"><i class="fa-solid fa-right-left"></i><span>${esc(t('btn_switch_focus'))}</span></button>
+        </div>
+        <small class="ssw-muted">${esc(t('notes_switch_hint'))}</small>` : ''}
+        <label class="ssw-label" for="ssw_n_guest">${esc(t('notes_guest'))} <span class="ssw-opt">${esc(t('focus_note_opt'))}</span></label>
+        <input id="ssw_n_guest" type="text" class="text_pole" maxlength="80" autocomplete="off" placeholder="${esc(t('notes_guest_ph'))}">
+        <small class="ssw-muted">${esc(t('notes_guest_hint'))}</small>
+
+        <div class="ssw-label-row">
+            <label class="ssw-label" for="ssw_n_note">${esc(t('notes_note'))}</label>
+            <span class="ssw-row-buttons">
+                <button type="button" class="menu_button menu_button_icon ssw-mini ssw-n-extract" title="${esc(t('extract_hint'))}"><i class="fa-solid fa-wand-magic-sparkles"></i><span>${esc(t('btn_extract'))}</span></button>
+                <button type="button" class="menu_button menu_button_icon ssw-mini ssw-n-speech" title="${esc(t('speech_hint'))}"><i class="fa-solid fa-quote-left"></i><span>${esc(t('btn_speech'))}</span></button>
+            </span>
+        </div>
+        <textarea id="ssw_n_note" class="text_pole" rows="6" maxlength="${MAX_NOTE}" placeholder="${esc(t('focus_note_ph'))}"></textarea>
+
+        <div class="ssw-label-row">
+            <label class="ssw-label" for="ssw_n_memory">${esc(t('notes_memory', { name }))}</label>
+            <button type="button" class="menu_button menu_button_icon ssw-mini ssw-n-memory" title="${esc(t('memory_hint'))}"><i class="fa-solid fa-wand-magic-sparkles"></i><span>${esc(t('btn_memory'))}</span></button>
+        </div>
+        <textarea id="ssw_n_memory" class="text_pole" rows="5" maxlength="${MAX_NOTE}" placeholder="${esc(t('notes_memory_ph'))}"></textarea>
+
+        <label class="ssw-label" for="ssw_n_cast">${esc(t('notes_cast'))}</label>
+        <input id="ssw_n_cast" type="text" class="text_pole" maxlength="500" autocomplete="off" placeholder="${esc(t('notes_cast_ph'))}">
+        <small class="ssw-muted">${esc(t('notes_ai_hint'))}</small>`;
+
+    const $ = (sel) => root.querySelector(sel);
+    const nameInput = $('#ssw_n_name');
+    const guestInput = $('#ssw_n_guest');
+    const noteInput = $('#ssw_n_note');
+    const memoryInput = $('#ssw_n_memory');
+    const castInput = $('#ssw_n_cast');
+    if (nameInput) nameInput.value = name;
+    guestInput.value = String(st.guest ?? '');
+    noteInput.value = String(st.note ?? '');
+    memoryInput.value = String(st.memory ?? '');
+    castInput.value = String(st.cast ?? '') || castNames(st).join(', ');
+
+    $('.ssw-n-switch')?.addEventListener('click', () => {
+        const next = nameInput.value.trim();
+        if (!next) return toastr.warning(t('err_noname'));
+        if (next === name) return;
+        // Notes and memory belong to the previous character.
+        name = next;
+        noteInput.value = '';
+        memoryInput.value = '';
+        root.querySelector('.ssw-sub').textContent = t('notes_sub', { name });
+        toastr.info(t('notes_switched', { name }));
+    });
+    const extractBtn = $('.ssw-n-extract');
+    extractBtn.addEventListener('click', async () => {
+        const result = await runAiButton(extractBtn, signal => extractProfile(name, avatar, signal, noteInput.value));
+        if (!result) return;
+        noteInput.value = result.note.slice(0, MAX_NOTE);
+        if (result.cast) castInput.value = result.cast;
+        toastr.success(t('ok_extract', { name }));
+    });
+    $('.ssw-n-speech').addEventListener('click', async () => {
+        try {
+            const card = avatar ? await loadCardData(avatar) : null;
+            const memory = elephantMemory();
+            const names = namesFor(name, noteInput.value, memory);
+            const lines = speechExamples(cardField(card, 'mes_example'), names);
+            // Lines 코끼리를 생각하지마 saved from the chat itself, and how the character talks there.
+            const member = elephantMember(memory, names);
+            for (const line of speechFromMemory(member)) if (!lines.includes(line) && lines.length < 8) lines.push(line);
+            const style = String(member?.speech ?? '').trim().slice(0, 300);
+            const address = elephantAddress(member).replace('{{user}}', ctx().name1 || 'the user');
+            if (!lines.length && !style && !address) return toastr.info(t('speech_none', { name }));
+            const block = [
+                lines.length ? `Speech examples:\n${lines.map(l => `- ${l}`).join('\n')}` : '',
+                style ? `Speech: ${style}` : '',
+                address ? `${name} ${address}.` : '',
+            ].filter(Boolean).join('\n');
+            noteInput.value = (noteInput.value.trim() ? `${noteInput.value.trim()}\n\n` : '') + block;
+            noteInput.value = noteInput.value.slice(0, MAX_NOTE);
+            toastr.success(t('ok_speech', { n: lines.length + (style ? 1 : 0) + (address ? 1 : 0) }));
+        } catch (err) {
+            reportAiError(err);
+        }
+    });
+    const memoryBtn = $('.ssw-n-memory');
+    memoryBtn.addEventListener('click', async () => {
+        const result = await runAiButton(memoryBtn, signal => makeMemory(name, signal, noteInput.value));
+        if (!result) return;
+        memoryInput.value = result.slice(0, MAX_NOTE);
+        toastr.success(t('ok_memory', { name }));
+    });
+
+    const popup = makePopup(root, c.POPUP_TYPE.CONFIRM, { okButton: t('btn_save'), cancelButton: t('btn_cancel') });
+    const result = await popup.show();
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
+
+    // The chat may have changed while the popup was open.
+    const now = getState();
+    if (!now || ctx().getCurrentChatId() !== chatId || now.mode !== st.mode) return toastr.warning(t('err_changed'));
+    const guest = guestInput.value.trim().slice(0, 80);
+    now.guest = guest && guest !== name ? guest : '';
+    now.note = noteInput.value.slice(0, MAX_NOTE);
+    now.memory = memoryInput.value.slice(0, MAX_NOTE);
+    now.cast = castInput.value.slice(0, 500);
+    if (isFocus && name !== now.name) {
+        now.name = name.slice(0, 80);
+        const me = currentCharacter();
+        if (me) rememberName(me.avatar, now.name);
+    }
+    intrusion = null;
+    await ctx().saveMetadata();
+    refreshAll();
+    toastr.success(t('ok_notes'));
 }
 
 // ---------- back ----------
@@ -695,23 +1660,79 @@ async function openBackDialog() {
                 <span class="ssw-option-text"><b>${esc(o.title)}</b><small>${esc(o.desc)}</small></span>
                 <i class="fa-solid fa-chevron-right ssw-option-go"></i>
             </button>`).join('')}
-        </div>`;
+        </div>
+        ${getSettings().reentryNote && newCount > 0 ? `
+        <label class="checkbox_label ssw-toggle ssw-recap" for="ssw_recap">
+            <input id="ssw_recap" type="checkbox">
+            <span>${esc(t('recap_label'))}<small>${esc(t('recap_hint'))}</small></span>
+        </label>
+        ${elephantRememberCommand() ? `
+        <label class="checkbox_label ssw-toggle ssw-recap ssw-elephant" for="ssw_elephant">
+            <input id="ssw_elephant" type="checkbox">
+            <span>${esc(t('elephant_keep_label'))}<small>${esc(t(isCard ? 'elephant_keep_hint_card' : 'elephant_keep_hint_focus'))}</small></span>
+        </label>` : ''}` : ''}`;
+    // Keeping the summary in the memory needs the summary.
+    root.querySelector('#ssw_elephant')?.addEventListener('change', (e) => {
+        const recapBox = root.querySelector('#ssw_recap');
+        if (e.target.checked && recapBox) recapBox.checked = true;
+    });
+    root.querySelector('#ssw_recap')?.addEventListener('change', (e) => {
+        const keepBox = root.querySelector('#ssw_elephant');
+        if (!e.target.checked && keepBox) keepBox.checked = false;
+    });
 
     const popup = makePopup(root, c.POPUP_TYPE.TEXT, { okButton: false, cancelButton: t('btn_cancel'), defaultResult: c.POPUP_RESULT.CANCELLED });
     root.querySelectorAll('.ssw-option').forEach(btn => btn.addEventListener('click', () => popup.complete(Number(btn.dataset.result))));
     const result = await popup.show();
     if (result !== A && result !== B) return;
+    const wantRecap = !!root.querySelector('#ssw_recap')?.checked;
+    // Only when the 1:1 messages will not be in the multi-bot chat; there the memory summarizes them itself.
+    const keepInElephant = wantRecap && result === B && !!root.querySelector('#ssw_elephant')?.checked;
+    // Merging into or trimming a chat while 코끼리를 생각하지마 writes the same chat file could lose one side's change.
+    const writesFiles = isCard ? result === A : result === B;
+    const elephantFirst = () => {
+        const why = writesFiles ? elephantWait() : '';
+        if (why) toastr.warning(why);
+        return !why;
+    };
+    if (!elephantFirst()) return;
+
+    // Summary of the 1:1 part for the group (only when the user ticked it). Runs before the screen is locked.
+    const getRecap = async () => {
+        if (!wantRecap) return '';
+        const from = Number.isFinite(base) ? Math.max(0, base) : ctx().chat.length;
+        try {
+            return await withProgressPopup(t('recap_working'), signal => makeRecap(name, ctx().chat.slice(from), signal));
+        } catch (err) {
+            reportAiError(err);
+            if (isAbort(err)) return null; // cancelled: stay in the 1:1 chat
+            return '';
+        }
+    };
 
     if (isCard) {
-        await exclusive(() => backFromCard(st, result === A));
+        // Ask about a renamed or missing multi-bot card before the screen is locked for copying.
+        let originIndex = findOriginIndex(st);
+        if (originIndex < 0) {
+            toastr.warning(t('err_origin_missing'));
+            originIndex = await pickOriginCard(st);
+            if (originIndex < 0) return;
+        }
+        const recap = await getRecap();
+        if (recap === null || !elephantFirst()) return;
+        await exclusive(() => backFromCard(st, result === A, originIndex, recap, keepInElephant));
     } else if (result === A) {
-        await exclusive(() => backFromFocusStay());
+        const recap = await getRecap();
+        if (recap === null) return;
+        await exclusive(() => backFromFocusStay(st, recap));
     } else {
         if (newCount > 0) {
             const ok = await ctx().Popup.show.confirm(t('opt_split'), t('confirm_split', { n: newCount }));
             if (!ok) return;
         }
-        await exclusive(() => backFromFocusSplit(st));
+        const recap = await getRecap();
+        if (recap === null || !elephantFirst()) return;
+        await exclusive(() => backFromFocusSplit(st, recap, keepInElephant));
     }
 }
 
@@ -737,18 +1758,21 @@ async function pickOriginCard(st) {
     return result === c.POPUP_RESULT.AFFIRMATIVE ? picker.getSelected() : -1;
 }
 
-async function backFromCard(st, merge) {
-    let originIndex = findOriginIndex(st);
-    if (originIndex < 0) {
-        toastr.warning(t('err_origin_missing'));
-        originIndex = await pickOriginCard(st);
-        if (originIndex < 0) return;
-    }
+async function backFromCard(st, merge, originIndex, recap = '', keepInElephant = false) {
     const c = ctx();
     const origin = c.characters[originIndex];
+    if (!origin) return toastr.error(t('err_switch'));
 
     await c.saveChat();
-    const file = await fetchChatFile(origin, st.originFile);
+    let originFile = '';
+    let file = null;
+    for (const candidate of chatFileCandidates([st.originAvatar, origin.avatar], st.originFile)) {
+        file = await fetchChatFile(origin, candidate);
+        if (file) {
+            originFile = candidate;
+            break;
+        }
+    }
     if (!file) return toastr.error(t('err_origin_file'));
 
     let merged = 0;
@@ -758,13 +1782,14 @@ async function backFromCard(st, merge) {
         if (newMessages.length > 0) {
             if (file.messages.length !== Number(st.originLength)) toastr.warning(t('warn_origin_changed'));
             const all = [...file.messages, ...newMessages];
-            await saveChatFile(origin, st.originFile, file.header, all);
+            await saveChatFile(origin, originFile, file.header, all);
             merged = newMessages.length;
             // Remember what was merged so a second merge does not duplicate messages.
             ctx().chatMetadata[MODULE_NAME] = {
                 ...st,
                 originAvatar: origin.avatar,
                 originName: origin.name,
+                originFile,
                 baseLength: ctx().chat.length,
                 originLength: all.length,
                 mergedAt: Date.now(),
@@ -773,19 +1798,30 @@ async function backFromCard(st, merge) {
         }
     }
 
-    if (!await openChatOf(originIndex, st.originFile)) return toastr.error(t('err_switch'));
+    if (!await openChatOf(originIndex, originFile)) return toastr.error(t('err_switch'));
+    // The group only needs the re-entry note when it can see the 1:1 part (merged) or gets its summary.
+    const reentry = (merged || recap) ? makeReentry(st.soloName, recap) : null;
+    if (reentry && !getState()) {
+        ctx().chatMetadata[MODULE_NAME] = reentry;
+        await ctx().saveMetadata();
+        refreshAll();
+    }
+    if (!merge && keepInElephant && recap && await rememberInElephant(st.soloName, recap)) toastr.success(t('ok_elephant_note'));
     if (!merge) toastr.success(t('ok_kept'));
     else toastr.success(merged ? t('ok_merged', { n: merged }) : t('ok_nothing'));
 }
 
-async function backFromFocusStay() {
+async function backFromFocusStay(st, recap = '') {
     const c = ctx();
-    delete c.chatMetadata[MODULE_NAME];
+    const hadScene = c.chat.length > (Number(st?.startIndex) || 0);
+    const reentry = hadScene ? makeReentry(st?.name, recap) : null;
+    if (reentry) c.chatMetadata[MODULE_NAME] = reentry;
+    else delete c.chatMetadata[MODULE_NAME];
     await c.saveMetadata();
     toastr.success(t('ok_stay'));
 }
 
-async function backFromFocusSplit(st) {
+async function backFromFocusSplit(st, recap = '', keepInElephant = false) {
     const c = ctx();
     const me = currentCharacter();
     if (!me) return;
@@ -805,13 +1841,16 @@ async function backFromFocusSplit(st) {
         chat.splice(start);
     }
 
-    delete ctx().chatMetadata[MODULE_NAME];
+    const reentry = archiveName && recap ? makeReentry(st.name, recap) : null;
+    if (reentry) ctx().chatMetadata[MODULE_NAME] = reentry;
+    else delete ctx().chatMetadata[MODULE_NAME];
     await ctx().saveChat();
     if (archiveName) {
         // Same signal ST sends after deleting messages, so memory/tracker extensions can catch up.
         await ctx().eventSource.emit(events().MESSAGE_DELETED, ctx().chat.length);
     }
     await ctx().reloadCurrentChat();
+    if (archiveName && keepInElephant && recap && await rememberInElephant(st.name, recap)) toastr.success(t('ok_elephant_note'));
     toastr.success(archiveName ? t('ok_split', { file: archiveName }) : t('ok_stay'));
 }
 
@@ -859,6 +1898,7 @@ function buildSettingsPanel(open = false) {
                 <div id="solo_switch_status" class="ssw-status"></div>
                 <div class="ssw-actions">
                     <div id="solo_switch_btn_start" class="menu_button menu_button_icon"><i class="fa-solid fa-arrow-right-arrow-left"></i><span>${esc(t('menu_start'))}</span></div>
+                    <div id="solo_switch_btn_notes" class="menu_button menu_button_icon"><i class="fa-solid fa-sliders"></i><span>${esc(t('notes_title'))}</span></div>
                     <div id="solo_switch_btn_back" class="menu_button menu_button_icon"><i class="fa-solid fa-arrow-rotate-left"></i><span>${esc(t('menu_back'))}</span></div>
                 </div>
 
@@ -870,6 +1910,10 @@ function buildSettingsPanel(open = false) {
                 ${toggle('solo_switch_copy_meta', t('set_copy_meta'), t('set_copy_meta_hint'))}
                 ${toggle('solo_switch_avatars', t('set_avatar'), t('set_avatar_hint'))}
                 ${toggle('solo_switch_bridge', t('set_bridge'))}
+                ${toggle('solo_switch_reentry', t('set_reentry'), t('set_reentry_hint'))}
+                ${toggle('solo_switch_intrusion', t('set_intrusion'), t('set_intrusion_hint'))}
+                ${toggle('solo_switch_elephant', t('set_elephant'), t('set_elephant_hint'))}
+                <small id="solo_switch_elephant_state" class="ssw-muted ssw-elephant-state"></small>
                 ${toggle('solo_switch_chip_toggle', t('set_chip'))}
 
                 <details class="ssw-details">
@@ -878,6 +1922,14 @@ function buildSettingsPanel(open = false) {
                         <label for="solo_switch_depth">${esc(t('set_depth'))}<small>${esc(t('set_depth_hint'))}</small></label>
                         <input id="solo_switch_depth" class="text_pole" type="number" min="0" max="100" step="1">
                     </div>
+                    <div class="ssw-field ssw-field-row">
+                        <label for="solo_switch_profile_depth">${esc(t('set_profile_depth'))}<small>${esc(t('set_profile_depth_hint'))}</small></label>
+                        <input id="solo_switch_profile_depth" class="text_pole" type="number" min="0" max="100" step="1">
+                    </div>
+                    <div class="ssw-field ssw-field-row">
+                        <label for="solo_switch_reentry_count">${esc(t('set_reentry_count'))}<small>${esc(t('set_reentry_count_hint'))}</small></label>
+                        <input id="solo_switch_reentry_count" class="text_pole" type="number" min="1" max="20" step="1">
+                    </div>
                     <div class="ssw-field">
                         <label for="solo_switch_focus_prompt">${esc(t('set_focus_prompt'))}</label>
                         <textarea id="solo_switch_focus_prompt" class="text_pole" rows="6"></textarea>
@@ -885,6 +1937,10 @@ function buildSettingsPanel(open = false) {
                     <div class="ssw-field">
                         <label for="solo_switch_bridge_prompt">${esc(t('set_bridge_prompt'))}</label>
                         <textarea id="solo_switch_bridge_prompt" class="text_pole" rows="4"></textarea>
+                    </div>
+                    <div class="ssw-field">
+                        <label for="solo_switch_reentry_prompt">${esc(t('set_reentry_prompt'))}</label>
+                        <textarea id="solo_switch_reentry_prompt" class="text_pole" rows="4"></textarea>
                     </div>
                     <small class="ssw-muted">${esc(t('set_placeholders'))}</small>
                     <div class="ssw-actions"><div id="solo_switch_reset" class="menu_button menu_button_icon"><i class="fa-solid fa-rotate"></i><span>${esc(t('set_reset'))}</span></div></div>
@@ -901,12 +1957,19 @@ function buildSettingsPanel(open = false) {
     el('solo_switch_copy_meta').checked = !!s.copyMetadata;
     el('solo_switch_avatars').checked = !!s.keepAvatars;
     el('solo_switch_bridge').checked = !!s.bridgeNote;
+    el('solo_switch_reentry').checked = !!s.reentryNote;
+    el('solo_switch_intrusion').checked = !!s.detectIntrusion;
+    el('solo_switch_elephant').checked = !!s.elephantLink;
     el('solo_switch_chip_toggle').checked = !!s.showChip;
     el('solo_switch_depth').value = String(s.depth);
+    el('solo_switch_profile_depth').value = String(s.profileDepth);
+    el('solo_switch_reentry_count').value = String(s.reentryCount);
     el('solo_switch_focus_prompt').value = s.focusPrompt;
     el('solo_switch_bridge_prompt').value = s.bridgePrompt;
+    el('solo_switch_reentry_prompt').value = s.reentryPrompt;
 
     el('solo_switch_btn_start').addEventListener('click', () => openStartDialog());
+    el('solo_switch_btn_notes').addEventListener('click', () => openNotesDialog());
     el('solo_switch_btn_back').addEventListener('click', () => openBackDialog());
     el('solo_switch_language').addEventListener('change', (e) => {
         s.language = e.target.value;
@@ -917,21 +1980,50 @@ function buildSettingsPanel(open = false) {
     el('solo_switch_copy_meta').addEventListener('change', (e) => { s.copyMetadata = e.target.checked; save(); });
     el('solo_switch_avatars').addEventListener('change', (e) => { s.keepAvatars = e.target.checked; save(); });
     el('solo_switch_bridge').addEventListener('change', (e) => { s.bridgeNote = e.target.checked; save(); });
+    el('solo_switch_reentry').addEventListener('change', (e) => { s.reentryNote = e.target.checked; save(); });
+    el('solo_switch_intrusion').addEventListener('change', (e) => {
+        s.detectIntrusion = e.target.checked;
+        if (!s.detectIntrusion) intrusion = null;
+        save();
+        renderChip();
+    });
+    el('solo_switch_elephant').addEventListener('change', (e) => {
+        s.elephantLink = e.target.checked;
+        save();
+        applyPrompt();
+        renderElephantState();
+    });
     el('solo_switch_chip_toggle').addEventListener('change', (e) => { s.showChip = e.target.checked; save(); renderChip(); });
     el('solo_switch_depth').addEventListener('change', (e) => {
         s.depth = Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0));
         e.target.value = String(s.depth);
         save();
+        renderElephantState();
+    });
+    el('solo_switch_profile_depth').addEventListener('change', (e) => {
+        s.profileDepth = Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0));
+        e.target.value = String(s.profileDepth);
+        save();
+    });
+    el('solo_switch_reentry_count').addEventListener('change', (e) => {
+        s.reentryCount = Math.min(20, Math.max(1, parseInt(e.target.value, 10) || 1));
+        e.target.value = String(s.reentryCount);
+        save();
     });
     el('solo_switch_focus_prompt').addEventListener('input', (e) => { s.focusPrompt = e.target.value; save(); });
     el('solo_switch_bridge_prompt').addEventListener('input', (e) => { s.bridgePrompt = e.target.value; save(); });
+    el('solo_switch_reentry_prompt').addEventListener('input', (e) => { s.reentryPrompt = e.target.value; save(); });
     el('solo_switch_reset').addEventListener('click', () => {
         s.depth = defaultSettings.depth;
+        s.profileDepth = defaultSettings.profileDepth;
         s.focusPrompt = DEFAULT_FOCUS_PROMPT;
         s.bridgePrompt = DEFAULT_BRIDGE_PROMPT;
+        s.reentryPrompt = DEFAULT_REENTRY_PROMPT;
         el('solo_switch_depth').value = String(s.depth);
+        el('solo_switch_profile_depth').value = String(s.profileDepth);
         el('solo_switch_focus_prompt').value = s.focusPrompt;
         el('solo_switch_bridge_prompt').value = s.bridgePrompt;
+        el('solo_switch_reentry_prompt').value = s.reentryPrompt;
         save();
     });
 
@@ -945,7 +2037,7 @@ function buildSettingsPanel(open = false) {
 }
 
 function registerCommands() {
-    const { SlashCommandParser, SlashCommand, SlashCommandArgument, ARGUMENT_TYPE } = ctx();
+    const { SlashCommandParser, SlashCommand, SlashCommandArgument, SlashCommandEnumValue, ARGUMENT_TYPE } = ctx();
     if (!SlashCommandParser?.addCommandObject || !SlashCommand?.fromProps) return;
     const taken = (name) => Object.hasOwn(SlashCommandParser.commands ?? {}, name);
 
@@ -967,9 +2059,28 @@ function registerCommands() {
                     description: 'character name for one-character mode (optional; opens the dialog when empty)',
                     typeList: ARGUMENT_TYPE.STRING,
                     isRequired: false,
+                    // Suggests the names used before with the open card; any other name still works.
+                    enumProvider: typeof SlashCommandEnumValue === 'function' ? () => {
+                        const me = currentCharacter();
+                        const names = me ? getSettings().knownNames[me.avatar] : null;
+                        return Array.isArray(names) ? names.map(n => new SlashCommandEnumValue(n)) : [];
+                    } : undefined,
+                    forceEnum: false,
                 }),
             ],
             helpString: '<div>Solo Switch: switch to a 1:1 chat. <code>/solo</code> opens the dialog, <code>/solo Arin</code> starts one-character mode with Arin.</div>',
+        }));
+    }
+
+    if (!taken('solo-notes')) {
+        SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+            name: 'solo-notes',
+            callback: async () => {
+                await openNotesDialog();
+                return '';
+            },
+            returns: 'nothing',
+            helpString: '<div>Solo Switch: open the 1:1 notes (character notes, memory, a guest who joins for a while, switching to another character).</div>',
         }));
     }
 
@@ -997,8 +2108,26 @@ function onCharacterRenamed(oldAvatar, newAvatar) {
     }
     s.avatarAliases[oldAvatar] = newAvatar;
     delete s.avatarAliases[newAvatar];
-    const keys = Object.keys(s.avatarAliases);
-    for (const key of keys.slice(0, Math.max(0, keys.length - 200))) delete s.avatarAliases[key];
+    trimAliases(s.avatarAliases);
+    ctx().saveSettingsDebounced();
+}
+
+function trimAliases(map) {
+    const keys = Object.keys(map);
+    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_ALIASES))) delete map[key];
+}
+
+/** Remembers renamed chat files, so going back still finds a renamed multi-bot chat (ST 1.18+). */
+function onChatRenamed(data) {
+    if (!data || data.groupId || !data.avatarId) return;
+    const strip = (name) => String(name ?? '').replace(/\.jsonl$/i, '');
+    const oldFile = strip(data.oldFileName);
+    const newFile = strip(data.newFileName).trim();
+    if (!oldFile || !newFile || oldFile === newFile) return;
+    const s = getSettings();
+    s.chatAliases[chatAliasKey(data.avatarId, oldFile)] = newFile;
+    delete s.chatAliases[chatAliasKey(data.avatarId, newFile)];
+    trimAliases(s.chatAliases);
     ctx().saveSettingsDebounced();
 }
 
@@ -1041,14 +2170,42 @@ function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
         refreshAll();
     });
     on(ev.CHAT_CHANGED, () => {
+        intrusion = null;
+        countingReply = false;
         refreshAll();
         fixStaleAvatars();
     });
-    on(ev.GENERATION_STARTED, (type) => { currentGenType = type ?? 'normal'; });
-    on(ev.GENERATION_AFTER_COMMANDS, () => applyPrompt());
-    on(ev.GENERATION_ENDED, () => { currentGenType = null; });
-    on(ev.GENERATION_STOPPED, () => { currentGenType = null; });
+    // The prompt is rebuilt for every generation, before SillyTavern assembles it.
+    const onGeneration = (type, _options, dryRun) => {
+        currentGenType = type || 'normal';
+        if (!dryRun) countingReply = REPLY_GEN_TYPES.has(currentGenType);
+        applyPrompt();
+    };
+    const onGenerationDone = () => {
+        countingReply = false;
+        currentGenType = null;
+        applyPrompt();
+    };
+    // A reply that actually arrived (not an error or a stop) uses up one re-entry turn.
+    const onMessageReceived = (mesId) => {
+        if (countingReply) {
+            countingReply = false;
+            consumeReentry();
+        }
+        checkIntrusion(mesId);
+    };
+    on(ev.GENERATION_STARTED, onGeneration);
+    on(ev.GENERATION_AFTER_COMMANDS, onGeneration);
+    on(ev.GENERATION_ENDED, onGenerationDone);
+    on(ev.GENERATION_STOPPED, onGenerationDone);
+    on(ev.MESSAGE_RECEIVED, onMessageReceived);
+    on(ev.CHAT_RENAMED, onChatRenamed);
     on(ev.CHARACTER_RENAMED, onCharacterRenamed);
     on(ev.CHARACTER_RENAMED_IN_PAST_CHAT, onRenamedInPastChat);
+    // 코끼리를 생각하지마 says when its memory changed (v2.7.9+); the lines built from it follow.
+    on(ELEPHANT_CHANGED, () => {
+        applyPrompt();
+        renderElephantState();
+    });
     console.log(LOG, 'loaded');
 })();
