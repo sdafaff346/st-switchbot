@@ -77,10 +77,12 @@ const defaultSettings = Object.freeze({
     knownNames: {},
     avatarAliases: {},
     chatAliases: {},
+    soloCards: {},
 });
 
 const MAX_ALIASES = 200;
 const MAX_NOTE = 6000;
+const MAX_CAST = 2000;
 // Generation types that count as a reply for the re-entry countdown.
 const REPLY_GEN_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 
@@ -110,7 +112,7 @@ function getSettings() {
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(s, key)) s[key] = structuredClone(defaultSettings[key]);
     }
-    for (const key of ['knownNames', 'avatarAliases', 'chatAliases']) {
+    for (const key of ['knownNames', 'avatarAliases', 'chatAliases', 'soloCards']) {
         if (!s[key] || typeof s[key] !== 'object' || Array.isArray(s[key])) s[key] = {};
     }
     // Upgrade the instructions only when they are still the old defaults; edited ones are kept.
@@ -135,8 +137,23 @@ function lang() {
 function t(key, vars = {}) {
     const table = STRINGS[lang()] || STRINGS.en;
     let text = table[key] ?? STRINGS.en[key] ?? key;
-    for (const [k, v] of Object.entries(vars)) text = text.split(`{${k}}`).join(String(v));
+    for (const [k, v] of Object.entries(vars)) {
+        if (table === STRINGS.ko) text = text.replace(new RegExp(`\\{${k}\\}("?)(이\\(가\\)|은\\(는\\)|을\\(를\\)|와\\(과\\)|\\(으\\)로)`, 'g'), (_, quote, pair) => `{${k}}${quote}${josa(v, pair)}`);
+        text = text.split(`{${k}}`).join(String(v));
+    }
     return text;
+}
+
+/** Picks the Korean particle that fits the word before it; keeps both forms when the sound is unknown (Latin letters). */
+function josa(word, pair) {
+    const last = String(word ?? '').trim().slice(-1);
+    let final; // index of the final consonant, 0 for none, 8 for ㄹ
+    if (/[가-힣]/.test(last)) final = (last.charCodeAt(0) - 0xAC00) % 28;
+    else if (/[0-9]/.test(last)) final = [21, 8, 0, 16, 0, 0, 1, 8, 8, 0][Number(last)];
+    else return pair;
+    if (pair === '(으)로') return final && final !== 8 ? '으로' : '로';
+    const [closed, open] = { '이(가)': ['이', '가'], '은(는)': ['은', '는'], '을(를)': ['을', '를'], '와(과)': ['과', '와'] }[pair];
+    return final ? closed : open;
 }
 
 function esc(text) {
@@ -364,6 +381,123 @@ function findOriginIndex(st) {
     return byName.length === 1 ? byName[0] : -1;
 }
 
+async function postJson(url, body) {
+    const res = await fetch(url, {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        cache: 'no-cache',
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`${url} failed: ${res.status}`);
+    return await res.json();
+}
+
+// ---------- marks on messages ----------
+// Kept on the message itself, not in extra: SillyTavern swaps extra when a message is swiped.
+
+// Which 1:1 part a message belongs to ({ id, name }), for the start and end lines in the chat.
+const PART_TAG = 'solo_switch_part';
+// In a copied chat: where the message is in the multi-character chat and a hash of its text there ({ i, h }).
+const SRC_TAG = 'solo_switch_src';
+
+function hashText(text) {
+    let a = 0xdeadbeef;
+    let b = 0x41c6ce57;
+    for (const ch of String(text ?? '')) {
+        const n = ch.codePointAt(0);
+        a = Math.imul(a ^ n, 2654435761);
+        b = Math.imul(b ^ n, 1597334677);
+    }
+    return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+
+function partOf(st) {
+    const name = focusName(st);
+    return { id: `${st.createdAt ?? 0}:${name}`, name };
+}
+
+/** Marks the 1:1 messages of the open chat that have no mark yet. */
+function tagPart(st) {
+    const start = Number(st?.[baseKey(st)]);
+    if (!Number.isFinite(start)) return;
+    for (const m of ctx().chat.slice(Math.max(0, start))) if (m && !m[PART_TAG]) m[PART_TAG] = partOf(st);
+}
+
+let partTimer = null;
+
+function markPartsSoon() {
+    clearTimeout(partTimer);
+    partTimer = setTimeout(() => {
+        try { markParts(); } catch (err) { console.warn(LOG, err); }
+    }, 50);
+}
+
+/** Draws a small line where a 1:1 part starts and ends. */
+function markParts() {
+    const { chat } = ctx();
+    const st = getState();
+    const start = st ? Number(st[baseKey(st)]) : NaN;
+    const now = st ? partOf(st) : null;
+    const at = (i) => chat[i]?.[PART_TAG] ?? (now && chat[i] && i >= start ? now : null);
+    document.querySelectorAll('#chat .mes[mesid]').forEach(el => {
+        const i = Number(el.getAttribute('mesid'));
+        const part = at(i);
+        const starts = !!part && at(i - 1)?.id !== part.id;
+        const ends = !!part && i < chat.length - 1 && at(i + 1)?.id !== part.id;
+        el.classList.toggle('ssw-part-start', starts);
+        el.classList.toggle('ssw-part-end', ends);
+        if (starts) el.dataset.sswStart = t('part_start', { name: part.name });
+        else delete el.dataset.sswStart;
+        if (ends) el.dataset.sswEnd = t('part_end', { name: part.name });
+        else delete el.dataset.sswEnd;
+    });
+}
+
+/** Copied messages the user edited or swiped in the 1:1 chat. */
+function editedEarlier(st) {
+    const base = Math.max(0, Number(st?.baseLength) || 0);
+    return ctx().chat.slice(0, base).filter(m => m?.[SRC_TAG]?.h && m[SRC_TAG].h !== hashText(m.mes));
+}
+
+/**
+ * Writes those changes into the multi-character messages. A message that was changed or removed there too is
+ * left alone. An AI message keeps its old text as another swipe.
+ * @returns {{m: any, i: number}[]} what was applied
+ */
+function applyEdits(messages, edited) {
+    const done = [];
+    for (const m of edited) {
+        const { i, h } = m[SRC_TAG];
+        let at = messages[i] && hashText(messages[i].mes) === h ? i : -1;
+        if (at < 0) {
+            const same = messages.map((x, k) => (hashText(x?.mes) === h ? k : -1)).filter(k => k >= 0);
+            if (same.length === 1) at = same[0];
+        }
+        const old = messages[at];
+        if (!old || !!old.is_user !== !!m.is_user) continue;
+        const extra = { ...(old.extra ?? {}) };
+        // These describe the old text.
+        for (const key of ['display_text', 'token_count', 'reasoning', 'reasoning_duration', 'reasoning_display_text']) delete extra[key];
+        if (!old.is_user) {
+            if (!Array.isArray(old.swipes) || !old.swipes.length) {
+                old.swipes = [old.mes];
+                old.swipe_id = 0;
+            }
+            const current = Math.min(old.swipes.length - 1, Math.max(0, Number(old.swipe_id) || 0));
+            old.swipes[current] = old.mes;
+            const info = Array.isArray(old.swipe_info) ? old.swipe_info : [];
+            old.swipe_info = old.swipes.map((_, k) => info[k] ?? { send_date: old.send_date, extra: k === current ? structuredClone(old.extra ?? {}) : {} });
+            old.swipes.push(m.mes);
+            old.swipe_info.push({ send_date: m.send_date, extra: structuredClone(extra) });
+            old.swipe_id = old.swipes.length - 1;
+        }
+        old.mes = m.mes;
+        old.extra = extra;
+        done.push({ m, i: at });
+    }
+    return done;
+}
+
 function copyMetadataFrom(source, copy = getSettings().copyMetadata) {
     const meta = copy ? structuredClone(source ?? {}) : {};
     delete meta[MODULE_NAME];
@@ -511,6 +645,13 @@ async function openChatOf(charIndex, fileName) {
     return ctx().getCurrentChatId() === fileName;
 }
 
+/** Solo cards used with a multi-character bot, to find its past 1:1 chats. */
+function rememberSoloCard(key, avatar) {
+    const s = getSettings();
+    const list = Array.isArray(s.soloCards[key]) ? s.soloCards[key] : [];
+    s.soloCards[key] = [avatar, ...list.filter(a => a !== avatar)].slice(0, 20);
+}
+
 function rememberName(avatar, name) {
     const s = getSettings();
     const list = Array.isArray(s.knownNames[avatar]) ? s.knownNames[avatar] : [];
@@ -595,6 +736,7 @@ function applyPrompt() {
 // v2.6.5+, which hands out copies) and writes to it only through its own /lm-remember command, and only
 // when the user ticks that box. Without the extension, or with the link turned off, nothing here runs.
 
+const ELEPHANT_META = 'long_memory';
 const ELEPHANT_CHANGED = 'elephant:memoryChanged';
 const ELEPHANT_SECRET_CATS = new Set(['fact', 'note', 'item', 'character', 'thread']);
 const ELEPHANT_NOTE_MAX = 1500; // /lm-remember keeps at most this many characters
@@ -816,22 +958,34 @@ function elephantRememberCommand() {
     return typeof cmd?.callback === 'function' ? cmd : null;
 }
 
-function countNotes() {
+/** Texts of the user's own notes ("꼭 기억할 것") in the open chat's memory. */
+function elephantNotes() {
+    if (!getSettings().elephantLink) return [];
     try {
-        return (elephantApi()?.getLedger?.() ?? []).filter(e => e?.cat === 'note').length;
+        return (elephantApi()?.getLedger?.() ?? []).filter(e => e?.cat === 'note').map(e => String(e.value ?? '').trim()).filter(Boolean);
     } catch {
-        return 0;
+        return [];
     }
+}
+
+/** Notes added since the 1:1 chat was copied. Chats copied by older versions have no list to compare with. */
+function newElephantNotes(st) {
+    if (!Array.isArray(st?.noteKeys) || !elephantRememberCommand()) return [];
+    const before = new Set(st.noteKeys);
+    return elephantNotes().filter(note => !before.has(hashText(note)));
 }
 
 /** Keeps the 1:1 summary in the open chat's memory as a "must remember" note, through the extension's own command. */
 async function rememberInElephant(name, recap) {
-    const cmd = elephantRememberCommand();
     const body = String(recap ?? '').trim();
-    if (!cmd || !body) return false;
-    const head = t('elephant_note_head', { name, user: ctx().name1 || 'User' });
-    const text = `${head}\n${body}`.slice(0, ELEPHANT_NOTE_MAX);
-    const before = countNotes();
+    if (!body) return false;
+    return addElephantNote(`${t('elephant_note_head', { name, user: ctx().name1 || 'User' })}\n${body}`.slice(0, ELEPHANT_NOTE_MAX));
+}
+
+async function addElephantNote(text) {
+    const cmd = elephantRememberCommand();
+    if (!cmd) return false;
+    const before = elephantNotes().length;
     try {
         // Called directly so the text is not read as slash-command syntax (pipes, macros).
         await cmd.callback({}, text);
@@ -841,7 +995,7 @@ async function rememberInElephant(name, recap) {
         return false;
     }
     // The extension says itself when it could not take the note (busy, or the same note is there).
-    return countNotes() > before;
+    return elephantNotes().length > before;
 }
 
 // ---------- AI helpers (only ever run when the user presses a button) ----------
@@ -991,6 +1145,61 @@ function splitCast(text) {
     return { note: rest.join('\n').trim(), cast };
 }
 
+const LORE_SOURCE = 8000; // characters of lorebook entries sent with an AI button
+
+/** Active lorebook entries that name the character: the card's, the chat's and the globally selected books. */
+async function loreAbout(names, card) {
+    const c = ctx();
+    const books = new Set([card?.data?.extensions?.world, c.chatMetadata?.world_info]);
+    try {
+        const wi = await import('/scripts/world-info.js');
+        for (const name of wi.selected_world_info ?? []) books.add(name);
+        const file = String(card?.avatar ?? '').replace(/\.[^.]+$/, '');
+        for (const name of wi.world_info?.charLore?.find(x => x?.name === file)?.extraBooks ?? []) books.add(name);
+    } catch (err) {
+        console.warn(LOG, 'selected lorebooks not read', err);
+    }
+    const entries = [];
+    for (const name of [...books].filter(Boolean)) {
+        try {
+            const data = await c.loadWorldInfo?.(name);
+            for (const e of Object.values(data?.entries ?? {})) if (!e?.disable) entries.push({ keys: e.key ?? [], title: e.comment, text: e.content });
+        } catch (err) {
+            console.warn(LOG, 'lorebook not read', name, err);
+        }
+    }
+    // A card whose built-in book was never imported.
+    if (!card?.data?.extensions?.world) {
+        for (const e of card?.data?.character_book?.entries ?? []) if (e?.enabled !== false) entries.push({ keys: e?.keys ?? [], title: e?.comment || e?.name, text: e?.content });
+    }
+    const about = pickLore(entries, names);
+    let out = '';
+    for (const line of about) {
+        if (out.length + line.length > LORE_SOURCE) continue;
+        out += (out ? '\n\n' : '') + line;
+    }
+    return out;
+}
+
+function pickLore(entries, names) {
+    const keys = names.map(normKey).filter(Boolean);
+    // A one-letter name must stand alone or be followed by a Korean particle, or it matches inside other words.
+    const single = keys.filter(k => k.length < 2)
+        .map(k => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(k)}(?=(?:이|가|은|는|을|를|과|와|의|에게|도|에|랑|이랑)?(?:[^\\p{L}\\p{N}]|$))`, 'iu'));
+    const hit = (value, exact) => {
+        const text = normKey(value);
+        if (exact) return keys.includes(text);
+        return keys.some(k => k.length > 1 && text.includes(k)) || single.some(re => re.test(String(value ?? '')));
+    };
+    const scored = entries.map(e => ({
+        line: [String(e.title ?? '').trim(), plainText(e.text)].filter(Boolean).join(': '),
+        // An entry about the character first, then the ones that only mention them.
+        rank: (e.keys ?? []).some(k => hit(k, true)) || hit(e.title, false) ? 0 : hit(e.text, false) ? 1 : 2,
+        has: !!plainText(e.text),
+    })).filter(e => e.has && e.rank < 2);
+    return [...new Set(scored.sort((a, b) => a.rank - b.rank).map(e => e.line))];
+}
+
 async function extractProfile(name, avatar, signal, note = '') {
     const c = ctx();
     const card = avatar ? await loadCardData(avatar) : null;
@@ -1001,6 +1210,8 @@ async function extractProfile(name, avatar, signal, note = '') {
         const value = plainText(cardField(card, key));
         if (value) parts.push(`<${tag}>\n${value.slice(0, 12000)}\n</${tag}>`);
     }
+    const lore = await loreAbout(namesFor(name, note, elephantMemory()), card);
+    if (lore) parts.push(`<lorebook>\nWorld entries that mention ${name}. They may describe other characters too.\n${lore}\n</lorebook>`);
     const notes = elephantSource(name, note, 'profile');
     if (notes) parts.push(`<memory_notes>\nNotes a long-term memory extension keeps about this story.\n${notes}\n</memory_notes>`);
     const chat = transcript(c.chat, MAX_SOURCE);
@@ -1015,7 +1226,7 @@ function noticeSkipped({ skipped }) {
     if (skipped) toastr.info(t('ai_partial', { n: skipped }), '', { timeOut: 10000 });
 }
 
-async function makeMemory(name, signal, note = '') {
+async function makeMemory(name, signal, note = '', avatar = null) {
     const c = ctx();
     const user = c.name1 || 'User';
     const stats = {};
@@ -1026,6 +1237,10 @@ async function makeMemory(name, signal, note = '') {
     if (notes) {
         parts.push(`<memory_notes>\nNotes a long-term memory extension keeps about the whole story, including parts no longer shown as messages. `
             + `${name} witnessed only the events that list ${name}; a secret is known only by the people listed for it.\n${notes}\n</memory_notes>`);
+    }
+    const lore = await loreAbout(namesFor(name, note, elephantMemory()), avatar ? await loadCardData(avatar) : null);
+    if (lore) {
+        parts.push(`<lorebook>\nBackground entries for understanding names and places. They are not events ${name} remembers, and ${name} may not know what they say; use a fact from here only when the story shows ${name} knows it.\n${lore}\n</lorebook>`);
     }
     if (chat) parts.push(`<story>\n${chat}\n</story>`);
     const reply = await askModel(fill(MEMORY_SYSTEM, { focus: name, user }), parts.join('\n\n'), signal);
@@ -1125,15 +1340,19 @@ async function withProgressPopup(message, task) {
 
 // ---------- other cast members in a 1:1 reply (notice only, nothing is changed) ----------
 
+function nameList(text) {
+    return String(text ?? '').split(/[,，、\n]/).map(x => x.trim()).filter(Boolean);
+}
+
 function castNames(st) {
     const memory = elephantMemory();
-    const skip = new Set(ownNames(st).map(normKey));
-    const listed = String(st?.cast ?? '').split(/[,，、\n]/).map(x => x.trim());
-    const avatar = st?.mode === 'card' ? resolveAvatar(st.originAvatar) : currentCharacter()?.avatar;
-    const known = Array.isArray(getSettings().knownNames[avatar]) ? getSettings().knownNames[avatar] : [];
-    // People the memory extension has met; one-letter names are left out, they match inside other words.
-    const remembered = (Array.isArray(memory?.cast) ? memory.cast : []).flatMap(m => (memberNames(m).some(n => skip.has(normKey(n))) ? [] : memberNames(m)))
-        .filter(n => n.length >= 2);
+    // Names the user took out of the list in the notes stay out.
+    const skip = new Set([...ownNames(st), ...(Array.isArray(st?.castOff) ? st.castOff : [])].map(normKey));
+    const listed = nameList(st?.cast);
+    const key = st?.mode === 'card' ? resolveAvatar(st.originAvatar) : currentCharacter()?.avatar;
+    const known = Array.isArray(getSettings().knownNames[key]) ? getSettings().knownNames[key] : [];
+    // People the memory extension has met.
+    const remembered = (Array.isArray(memory?.cast) ? memory.cast : []).flatMap(m => (memberNames(m).some(n => skip.has(normKey(n))) ? [] : memberNames(m)));
     const out = [];
     for (const n of [...listed, ...known, ...remembered]) {
         if (!n || n.length > 40 || skip.has(normKey(n)) || out.includes(n)) continue;
@@ -1150,6 +1369,34 @@ function ownNames(st) {
     return [...namesFor(focusName(st), st?.note, memory), ...(guest ? namesFor(guest, '', memory) : []), String(ctx().name1 ?? '').trim()].filter(Boolean);
 }
 
+// Sentences that only mention someone: absent, remembered, described, or from another time.
+const NOT_ACTING = /없|떠났|떠난|못했|생각|기억|떠올|아까|어제|예전|전에|지난|그날|(?:이다|였다|이었다|에 있(?:었)?다|아니(?:다|었다))[.!…*\s]*$|いな[いか]|だった|である|思い出|昨日|さっき|前に|不在|没有?在|曾|昨天|记得|想起|以前/;
+
+/**
+ * True when a sentence starts with the (escaped) name as its subject and tells what that person does.
+ * Careful on purpose: a missed sentence costs nothing, a wrong notice is annoying.
+ */
+function actsInScene(narration, n, own) {
+    const others = own.map(escapeRegex).join('|') || '\u0002';
+    const lead = '^[\\s*_~"“”()-]*';
+    const ko = new RegExp(`${lead}(?:그때|그러자|곧|이내|갑자기|잠시 후|그 순간)?[,\\s]*${n}(?:이|가|은|는|도)\\s+(.+)$`);
+    const en = new RegExp(`${lead}(?:then|suddenly|meanwhile)?[,\\s]*${n}\\s+(?:[a-z]+ly\\s+)?(?!(?:is|was|has|does|always|perhaps|needed|used|seemed|seems)\\b)(?:[a-z]+ed|[a-z]{2,}s|came|ran|took|stood|sat|went|gave|held|put|left|threw|brought|shook|rose|drew|leaned)\\b(?!')`, 'i');
+    const ja = new RegExp(`${lead}${n}(?:は|が)(.+(?:た|る|く|す|う))[。！!…*\\s]*$`);
+    const zh = new RegExp(`${lead}${n}(?!的)([^，。]*(?:了|着|起|过来|进来).*)$`);
+    return narration.split(/(?<=[.!?…。！？])\s*|\n/).some(line => {
+        if (!line || NOT_ACTING.test(line)) return false;
+        const k = ko.exec(line);
+        if (k) {
+            if (!/다[.!…*\s]*$/.test(k[1]) || new RegExp(`(?:${others})(?:이|가|은|는)`).test(k[1])) return false;
+            // "세나가 만든 빵은 …": the verb describes a noun, the sentence is about something else.
+            return !k[1].split(/\s+/).slice(0, 2).some(w => /[가-힣]$/.test(w) && !/은$/.test(w) && (w.charCodeAt(w.length - 1) - 0xAC00) % 28 === 4);
+        }
+        if (en.test(line)) return true;
+        const cj = ja.exec(line) ?? zh.exec(line);
+        return !!cj && !new RegExp(`(?:${others})(?:は|が)`).test(cj[1]);
+    });
+}
+
 /** Name of another cast member who seems to speak or act in the text, or ''. */
 function findIntruder(text, names, own = []) {
     const full = plainText(text);
@@ -1163,7 +1410,12 @@ function findIntruder(text, names, own = []) {
         const body = mask(full);
         const narration = mask(told);
         const edge = /^[가-힣]/.test(name) ? '(?<![\\p{L}\\p{N}])' : '';
-        const patterns = [
+        // A one-letter name also turns up inside ordinary words, so only the clearest forms count.
+        const short = [...name].length < 2;
+        const patterns = short ? [
+            [body, new RegExp(`(?:^|\\n)[\\s*_>#"“「『【\\[(-]*${n}[\\s*_\\]】」』)]*[:：]`)],
+            ...(edge ? [[narration, new RegExp(`${edge}${n}(?:이|가|은|는)\\s*(?:말했|말한다|대답했|대답한다|외쳤|소리쳤|속삭였|중얼거렸|물었|묻는다)(?!던|었)`, 'u')]] : []),
+        ] : [
             [body, new RegExp(`(?:^|\\n)[\\s*_>#"“「『【\\[(-]*${n}[\\s*_\\]】」』)]*[:：]`)],
             [narration, new RegExp(`${edge}${n}(?:이|가|은|는)?\\s*(?:말했|말한다|대답했|대답한다|외쳤|소리쳤|속삭였|중얼거렸|물었|묻는다)(?!던|었)`, 'u')],
             [narration, new RegExp(`(?:^|[^\\p{L}])${n}\\s+(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|muttered|mutters)\\b`, 'iu')],
@@ -1171,6 +1423,7 @@ function findIntruder(text, names, own = []) {
             [narration, new RegExp(`${n}(?:说|道(?![歉理路具德])|问道|喊道|低声说)`)],
         ];
         if (patterns.some(([part, re]) => re.test(part))) return name;
+        if (!short && actsInScene(narration, n, own)) return name;
     }
     return '';
 }
@@ -1292,6 +1545,7 @@ function renderMenu() {
 
 function refreshAll() {
     trackEarlierMessages();
+    markPartsSoon();
     applyPrompt();
     try { renderChip(); } catch (err) { console.warn(LOG, err); }
     try { renderStatus(); } catch (err) { console.warn(LOG, err); }
@@ -1339,6 +1593,7 @@ function buildCardPicker(candidates, { onPick } = {}) {
     const input = wrap.querySelector('input');
     const list = wrap.querySelector('.ssw-list');
     let selected = -1;
+    let limit = MAX_LIST;
 
     const select = (idx) => {
         selected = idx;
@@ -1353,20 +1608,28 @@ function buildCardPicker(candidates, { onPick } = {}) {
         const q = input.value.trim().toLowerCase();
         const matches = candidates.filter(({ ch }) => !q || String(ch.name).toLowerCase().includes(q));
         // A card the search hides must not stay picked.
-        if (!matches.slice(0, MAX_LIST).some(({ i }) => i === selected)) selected = -1;
+        if (!matches.slice(0, limit).some(({ i }) => i === selected)) selected = -1;
         if (!candidates.length || !matches.length) {
             list.innerHTML = `<div class="ssw-empty">${esc(t(candidates.length ? 'no_match' : 'no_cards'))}</div>`;
             return;
         }
-        list.innerHTML = matches.slice(0, MAX_LIST).map(({ ch, i }) => `
+        const more = matches.length - limit;
+        list.innerHTML = matches.slice(0, limit).map(({ ch, i }) => `
             <div class="ssw-row${i === selected ? ' ssw-selected' : ''}" role="option" tabindex="0" data-idx="${i}" aria-selected="${i === selected}" title="${esc(ch.avatar)}">
                 ${avatarHtml(ch.avatar, ch.name)}
                 <span class="ssw-row-name">${esc(ch.name)}</span>
                 <i class="fa-solid fa-circle-check ssw-check"></i>
-            </div>`).join('');
+            </div>`).join('') + (more > 0 ? `<button type="button" class="ssw-more">${esc(t('list_more', { n: more }))}</button>` : '');
     };
 
     list.addEventListener('click', (e) => {
+        if (e.target.closest('.ssw-more')) {
+            const top = list.scrollTop;
+            limit += MAX_LIST;
+            render();
+            list.scrollTop = top;
+            return;
+        }
         const row = e.target.closest('.ssw-row');
         if (row) select(Number(row.dataset.idx));
     });
@@ -1387,7 +1650,10 @@ function buildCardPicker(candidates, { onPick } = {}) {
             next?.focus();
         }
     });
-    input.addEventListener('input', render);
+    input.addEventListener('input', () => {
+        limit = MAX_LIST;
+        render();
+    });
     input.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') e.preventDefault();
         if (e.key === 'ArrowDown') { e.preventDefault(); list.querySelector('.ssw-row')?.focus(); }
@@ -1413,6 +1679,96 @@ function preflightStart() {
     return busyReason();
 }
 
+const COPY_STEPS = [20, 50, 100, 200, 500];
+
+/** 1:1 chats that were started from this multi-character card, newest first. */
+async function findPastSolo(me) {
+    const c = ctx();
+    const s = getSettings();
+    const names = new Set(s.knownNames[me.avatar] ?? []);
+    const cards = new Set((s.soloCards[me.avatar] ?? []).map(resolveAvatar));
+    const current = c.getCurrentChatId();
+    const jobs = c.characters.map((ch, index) => ({ ch, index }))
+        .filter(({ ch }) => ch?.avatar && (ch.avatar === me.avatar || cards.has(ch.avatar) || names.has(ch.name)));
+    const lists = await Promise.all(jobs.map(async ({ ch, index }) => {
+        const chats = await postJson('/api/characters/chats', { avatar_url: ch.avatar, metadata: true });
+        return (Array.isArray(chats) ? chats : []).flatMap(chat => {
+            const st = chat?.chat_metadata?.[MODULE_NAME];
+            const file = String(chat?.file_name ?? '').replace(/\.jsonl$/i, '');
+            const mine = st?.mode === 'card' ? resolveAvatar(st.originAvatar) === me.avatar : st?.mode === 'focus' && ch.avatar === me.avatar;
+            if (!mine || !file || (file === current && ch.avatar === me.avatar)) return [];
+            const time = Number(chat.last_mes) || Date.parse(chat.last_mes) || Number(st.createdAt) || 0;
+            return [{ index, avatar: ch.avatar, file, isCard: st.mode === 'card', name: focusName(st) || ch.name, count: Number(chat.chat_items) || 0, time, preview: plainText(chat.mes).slice(0, 80) }];
+        });
+    }));
+    return lists.flat().sort((a, b) => b.time - a.time);
+}
+
+/** List of past 1:1 chats, read from the server when it is first shown. Returns { root, load, getSelected }. */
+function buildPastList(me, { onPick } = {}) {
+    const root = document.createElement('div');
+    root.className = 'ssw-list ssw-past';
+    root.setAttribute('role', 'listbox');
+    let items = null;
+    let selected = -1;
+    const select = (row) => {
+        selected = Number(row.dataset.idx);
+        root.querySelectorAll('.ssw-row').forEach(r => {
+            r.classList.toggle('ssw-selected', r === row);
+            r.setAttribute('aria-selected', String(r === row));
+        });
+    };
+    root.addEventListener('click', (e) => {
+        const row = e.target.closest('.ssw-row');
+        if (row) select(row);
+    });
+    root.addEventListener('dblclick', (e) => {
+        if (e.target.closest('.ssw-row')) onPick?.();
+    });
+    root.addEventListener('keydown', (e) => {
+        const row = e.target.closest('.ssw-row');
+        if (!row) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            select(row);
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            (e.key === 'ArrowDown' ? row.nextElementSibling : row.previousElementSibling)?.focus();
+        }
+    });
+    const empty = (key) => { root.innerHTML = `<div class="ssw-empty">${esc(t(key))}</div>`; };
+    const load = async () => {
+        if (items) return;
+        items = [];
+        empty('past_loading');
+        try {
+            items = await findPastSolo(me);
+        } catch (err) {
+            console.warn(LOG, 'past 1:1 chats not read', err);
+            items = null; // showing the tab again retries
+            return empty('past_error');
+        }
+        if (!items.length) return empty('past_none');
+        root.innerHTML = items.map((x, i) => `
+            <div class="ssw-row" role="option" tabindex="0" data-idx="${i}" aria-selected="false" title="${esc(x.file)}">
+                ${avatarHtml(x.avatar, x.name)}
+                <span class="ssw-row-name">${esc(x.name)}<small>${esc([t(x.isCard ? 'chip_card_hint' : 'chip_focus_hint'), t('past_count', { n: x.count }), x.time ? new Date(x.time).toLocaleString(lang(), { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''].filter(Boolean).join(' · '))}</small><small>${esc(x.preview)}</small></span>
+                <i class="fa-solid fa-circle-check ssw-check"></i>
+            </div>`).join('');
+    };
+    return { root, load, getSelected: () => items?.[selected] ?? null };
+}
+
+async function openPastSolo(item) {
+    const c = ctx();
+    await c.saveChat();
+    // The list of cards may have changed while the dialog was open.
+    const index = ctx().characters.findIndex(ch => ch?.avatar === item.avatar);
+    if (index < 0 || !await openChatOf(index, item.file)) return toastr.error(t('err_switch'));
+    toastr.success(t('ok_past', { name: item.name }));
+}
+
 async function openStartDialog() {
     if (busy) return toastr.info(t('err_working'));
     const problem = preflightStart();
@@ -1423,6 +1779,7 @@ async function openStartDialog() {
     const me = currentCharacter();
     const names = Array.isArray(s.knownNames[me.avatar]) ? s.knownNames[me.avatar] : [];
     let tab = s.lastTab === 'focus' ? 'focus' : 'card';
+    const total = c.chat.length;
     let popup = null;
 
     const root = document.createElement('div');
@@ -1438,9 +1795,22 @@ async function openStartDialog() {
         <div class="ssw-tabs" role="tablist">
             <button type="button" class="ssw-tab" role="tab" data-tab="card"><i class="fa-solid fa-id-card"></i><span>${esc(t('tab_card'))}</span></button>
             <button type="button" class="ssw-tab" role="tab" data-tab="focus"><i class="fa-solid fa-comment-dots"></i><span>${esc(t('tab_focus'))}</span></button>
+            <button type="button" class="ssw-tab" role="tab" data-tab="past"><i class="fa-solid fa-clock-rotate-left"></i><span>${esc(t('tab_past'))}</span></button>
         </div>
         <div class="ssw-pane" data-pane="card">
             <p class="ssw-desc">${esc(t('tab_card_desc'))}</p>
+            ${total > COPY_STEPS[0] ? `
+            <div class="ssw-copy">
+                <label class="ssw-label" for="ssw_copy">${esc(t('copy_label'))}</label>
+                <select id="ssw_copy" class="text_pole">
+                    <option value="0">${esc(t('copy_all', { n: total }))}</option>
+                    ${COPY_STEPS.filter(n => n < total).map(n => `<option value="${n}">${esc(t('copy_last', { n }))}</option>`).join('')}
+                </select>
+                <small class="ssw-muted" hidden>${esc(t('copy_hint'))}</small>
+            </div>` : ''}
+        </div>
+        <div class="ssw-pane" data-pane="past">
+            <p class="ssw-desc">${esc(t('tab_past_desc'))}</p>
         </div>
         <div class="ssw-pane" data-pane="focus">
             <p class="ssw-desc">${esc(t('tab_focus_desc'))}</p>
@@ -1457,6 +1827,10 @@ async function openStartDialog() {
 
     const picker = buildCardPicker(cardCandidates(me.avatar), { onPick: () => popup?.completeAffirmative() });
     root.querySelector('[data-pane="card"]').appendChild(picker.root);
+    const past = buildPastList(me, { onPick: () => popup?.completeAffirmative() });
+    root.querySelector('[data-pane="past"]').appendChild(past.root);
+    const copySelect = root.querySelector('#ssw_copy');
+    copySelect?.addEventListener('change', () => { copySelect.parentElement.querySelector('small').hidden = copySelect.value === '0'; });
     const nameInput = root.querySelector('.ssw-name');
     const noteInput = root.querySelector('.ssw-note');
 
@@ -1468,10 +1842,14 @@ async function openStartDialog() {
             b.setAttribute('aria-selected', String(on));
         });
         root.querySelectorAll('.ssw-pane').forEach(p => { p.hidden = p.dataset.pane !== tab; });
+        if (tab === 'past') past.load();
+        const ok = popup?.okButton;
+        if (ok) ok.textContent = t(tab === 'past' ? 'btn_open' : 'btn_switch');
     };
     root.querySelectorAll('.ssw-tab').forEach(b => b.addEventListener('click', () => {
         showTab(b.dataset.tab);
-        (tab === 'card' ? picker.focus : () => nameInput.focus())();
+        if (tab === 'card') picker.focus();
+        if (tab === 'focus') nameInput.focus();
     }));
     root.querySelectorAll('.ssw-namechip').forEach(b => b.addEventListener('click', () => {
         nameInput.value = b.dataset.name;
@@ -1498,6 +1876,7 @@ async function openStartDialog() {
             const idx = picker.getSelected();
             return idx >= 0 && ctx().characters[idx] ? '' : t('err_nopick');
         }
+        if (tab === 'past') return past.getSelected() ? '' : t('err_nopast');
         return nameInput.value.trim() ? '' : t('err_noname');
     };
 
@@ -1515,23 +1894,28 @@ async function openStartDialog() {
     extractBtn._sswAbort?.abort();
     if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
 
-    s.lastTab = tab;
-    ctx().saveSettingsDebounced();
+    if (tab !== 'past') {
+        s.lastTab = tab;
+        ctx().saveSettingsDebounced();
+    }
 
     // The state may have changed while the dialog was open.
     const late = preflightStart();
     if (late) return toastr.warning(late);
 
-    if (tab === 'card') {
+    if (tab === 'past') {
+        await exclusive(() => openPastSolo(past.getSelected()));
+    } else if (tab === 'card') {
         const wait = elephantWait();
         if (wait) return toastr.warning(wait);
-        await exclusive(() => startCardMode(picker.getSelected()));
+        await exclusive(() => startCardMode(picker.getSelected(), Number(copySelect?.value) || 0));
     } else {
         await exclusive(() => startFocusMode(nameInput.value.trim(), noteInput.value, extractedCast));
     }
 }
 
-async function startCardMode(soloIndex) {
+/** @param {number} last copy only this many of the latest messages; 0 copies all */
+async function startCardMode(soloIndex, last = 0) {
     const c = ctx();
     const origin = currentCharacter();
     const solo = c.characters[soloIndex];
@@ -1539,9 +1923,15 @@ async function startCardMode(soloIndex) {
     if (!origin || !solo || !originFile) return toastr.warning(t('err_nochar'));
 
     await c.saveChat();
+    const total = ctx().chat.length;
     const copies = stripBgMarkers(structuredClone(ctx().chat));
-    const messages = withAvatar(getSettings().copyMetadata ? copies : showSummarized(copies), origin.avatar);
+    copies.forEach((m, i) => { m[SRC_TAG] = { i, h: hashText(m.mes) }; });
+    const partial = last > 0 && last < total;
+    if (partial) copies.splice(0, total - last);
+    const messages = withAvatar(getSettings().copyMetadata && !partial ? copies : showSummarized(copies), origin.avatar);
     const meta = copyMetadataFrom(ctx().chatMetadata);
+    // That memory points at messages by number, which would be wrong in a shorter copy.
+    if (partial) delete meta[ELEPHANT_META];
     meta[MODULE_NAME] = {
         mode: 'card',
         soloName: solo.name,
@@ -1549,14 +1939,16 @@ async function startCardMode(soloIndex) {
         originAvatar: origin.avatar,
         originName: origin.name,
         originFile,
-        originLength: messages.length,
+        originLength: total,
         baseLength: messages.length,
         createdAt: Date.now(),
+        noteKeys: elephantNotes().map(hashText),
     };
     const fileName = newFileName(solo.name, `1on1 from ${origin.name}`);
     await ensureChatFolder(solo);
     await saveChatFile(solo, fileName, makeHeader(meta), messages);
 
+    rememberSoloCard(origin.avatar, solo.avatar);
     rememberName(origin.avatar, solo.name);
     if (!await openChatOf(soloIndex, fileName)) return toastr.error(t('err_switch'));
     toastr.success(t('ok_card', { name: solo.name }));
@@ -1570,7 +1962,7 @@ async function startFocusMode(name, note, cast = '') {
         mode: 'focus',
         name: String(name).trim().slice(0, 80),
         note: String(note ?? '').slice(0, MAX_NOTE),
-        cast: String(cast ?? '').slice(0, 500),
+        cast: String(cast ?? '').slice(0, MAX_CAST),
         startIndex: c.chat.length,
         createdAt: Date.now(),
     };
@@ -1580,6 +1972,36 @@ async function startFocusMode(name, note, cast = '') {
 }
 
 // ---------- 1:1 notes (profile, memory, guest, switch) ----------
+
+/** Notes and memory of a character who was in this 1:1 before, so changing back does not lose them. */
+function savedNotes(saved, name) {
+    const key = normKey(name);
+    return Object.entries(saved).find(([n]) => normKey(n) === key)?.[1] ?? { note: '', memory: '' };
+}
+
+/** Changes the 1:1 character of the open one-card chat without going back first. */
+async function switchFocus(next) {
+    const st = getState();
+    const wait = busyReason();
+    if (wait) return toastr.warning(wait);
+    const name = String(next).trim().slice(0, 80);
+    const old = st.name;
+    if (normKey(name) === normKey(old)) return toastr.info(t('switch_same', { name: old }));
+    tagPart(st);
+    st.saved = { ...st.saved, [old]: { note: st.note ?? '', memory: st.memory ?? '' } };
+    const back = savedNotes(st.saved, name);
+    st.note = back.note;
+    st.memory = back.memory;
+    st.name = name;
+    st.cast = [...new Set([...nameList(st.cast), old])].filter(n => normKey(n) !== normKey(name)).join(', ').slice(0, MAX_CAST);
+    st.castOff = (st.castOff ?? []).filter(n => normKey(n) !== normKey(old));
+    if (normKey(st.guest) === normKey(name)) st.guest = '';
+    intrusion = null;
+    await ctx().saveMetadata();
+    const me = currentCharacter();
+    if (me) rememberName(me.avatar, name);
+    toastr.success(t('ok_focus', { name }));
+}
 
 async function openNotesDialog() {
     const c = ctx();
@@ -1627,7 +2049,7 @@ async function openNotesDialog() {
         <textarea id="ssw_n_memory" class="text_pole" rows="5" maxlength="${MAX_NOTE}" placeholder="${esc(t('notes_memory_ph', { name }))}"></textarea>
 
         <label class="ssw-label" for="ssw_n_cast">${esc(t('notes_cast'))}</label>
-        <input id="ssw_n_cast" type="text" class="text_pole" maxlength="500" autocomplete="off" placeholder="${esc(t('notes_cast_ph'))}">
+        <input id="ssw_n_cast" type="text" class="text_pole" maxlength="${MAX_CAST}" autocomplete="off" placeholder="${esc(t('notes_cast_ph'))}">
         <small class="ssw-muted">${esc(t('notes_ai_hint'))}</small>`;
 
     const $ = (sel) => root.querySelector(sel);
@@ -1641,7 +2063,9 @@ async function openNotesDialog() {
     guestInput.value = String(st.guest ?? '');
     noteInput.value = String(st.note ?? '');
     memoryInput.value = String(st.memory ?? '');
-    castInput.value = String(st.cast ?? '') || castNames(st).join(', ');
+    const saved = { ...st.saved };
+    const shownCast = castNames(st);
+    castInput.value = shownCast.join(', ');
 
     $('.ssw-n-switch')?.addEventListener('click', () => {
         const next = nameInput.value.trim();
@@ -1649,9 +2073,12 @@ async function openNotesDialog() {
         if (next === name) return;
         // Notes and memory belong to the previous character, and so does a request still running.
         stopAi();
+        castInput.value = [...new Set([...nameList(castInput.value), name])].filter(n => normKey(n) !== normKey(next)).join(', ');
+        saved[name] = { note: noteInput.value, memory: memoryInput.value };
         name = next;
-        noteInput.value = '';
-        memoryInput.value = '';
+        const back = savedNotes(saved, name);
+        noteInput.value = back.note;
+        memoryInput.value = back.memory;
         root.querySelector('.ssw-sub').textContent = t('notes_sub', { name });
         toastr.info(t('notes_switched', { name }));
     });
@@ -1660,7 +2087,7 @@ async function openNotesDialog() {
         const result = await runAiButton(extractBtn, signal => extractProfile(name, avatar, signal, noteInput.value));
         if (!result) return;
         noteInput.value = result.note.slice(0, MAX_NOTE);
-        if (result.cast) castInput.value = result.cast;
+        if (result.cast) castInput.value = [...new Set([...nameList(castInput.value), ...nameList(result.cast)])].join(', ').slice(0, MAX_CAST);
         toastr.success(t('ok_extract', { name }));
     });
     $('.ssw-n-speech').addEventListener('click', async () => {
@@ -1689,7 +2116,7 @@ async function openNotesDialog() {
     });
     const memoryBtn = $('.ssw-n-memory');
     memoryBtn.addEventListener('click', async () => {
-        const result = await runAiButton(memoryBtn, signal => makeMemory(name, signal, noteInput.value));
+        const result = await runAiButton(memoryBtn, signal => makeMemory(name, signal, noteInput.value, avatar));
         if (!result) return;
         memoryInput.value = result.slice(0, MAX_NOTE);
         toastr.success(t('ok_memory', { name }));
@@ -1719,8 +2146,12 @@ async function openNotesDialog() {
     now.guest = guest && guest !== name ? guest : '';
     now.note = noteInput.value.slice(0, MAX_NOTE);
     now.memory = memoryInput.value.slice(0, MAX_NOTE);
-    now.cast = castInput.value.slice(0, 500);
+    now.cast = castInput.value.slice(0, MAX_CAST);
+    const kept = new Set(nameList(now.cast).map(normKey));
+    now.castOff = [...new Set([...(Array.isArray(now.castOff) ? now.castOff : []), ...shownCast])].filter(n => !kept.has(normKey(n)) && normKey(n) !== normKey(name)).slice(0, 100);
     if (isFocus && name !== now.name) {
+        tagPart(now);
+        now.saved = saved;
         now.name = name.slice(0, 80);
         const me = currentCharacter();
         if (me) rememberName(me.avatar, now.name);
@@ -1747,13 +2178,20 @@ async function openBackDialog() {
     const newCount = Math.max(0, c.chat.length - (Number.isFinite(base) ? base : c.chat.length));
     const A = c.POPUP_RESULT.CUSTOM1;
     const B = c.POPUP_RESULT.CUSTOM2;
+    const RETURN = c.POPUP_RESULT.CUSTOM3;
+    const archived = !isCard && !!st.archivedFrom;
+    const edits = isCard ? editedEarlier(st).length : 0;
+    const newNotes = isCard ? newElephantNotes(st) : [];
 
     const options = isCard
         ? [
             { result: A, icon: 'fa-link', title: t('opt_merge'), desc: t('opt_merge_desc', { n: newCount }), primary: true },
             { result: B, icon: 'fa-box-archive', title: t('opt_keep'), desc: t('opt_keep_desc', { name }) },
         ]
-        : [
+        : archived ? [
+            { result: RETURN, icon: 'fa-arrow-rotate-left', title: t('opt_return'), desc: t('opt_return_desc'), primary: true },
+            { result: A, icon: 'fa-check', title: t('opt_stay'), desc: t('opt_stay_desc') },
+        ] : [
             { result: A, icon: 'fa-check', title: t('opt_stay'), desc: t('opt_stay_desc'), primary: true },
             { result: B, icon: 'fa-scissors', title: t('opt_split'), desc: t('opt_split_desc', { n: newCount }), warn: newCount > 0 },
         ];
@@ -1777,12 +2215,22 @@ async function openBackDialog() {
                 <i class="fa-solid fa-chevron-right ssw-option-go"></i>
             </button>`).join('')}
         </div>
+        ${edits ? `
+        <label class="checkbox_label ssw-toggle ssw-recap" for="ssw_edits">
+            <input id="ssw_edits" type="checkbox">
+            <span>${esc(t('edits_label', { n: edits }))}<small>${esc(t('edits_hint'))}</small></span>
+        </label>` : ''}
+        ${newNotes.length ? `
+        <label class="checkbox_label ssw-toggle ssw-recap" for="ssw_notes_move">
+            <input id="ssw_notes_move" type="checkbox">
+            <span>${esc(t('notes_move_label', { n: newNotes.length }))}<small>${esc(t('notes_move_hint'))}</small></span>
+        </label>` : ''}
         ${getSettings().reentryNote && newCount > 0 ? `
         <label class="checkbox_label ssw-toggle ssw-recap" for="ssw_recap">
             <input id="ssw_recap" type="checkbox">
             <span>${esc(t('recap_label'))}<small>${esc(t('recap_hint'))}</small></span>
         </label>
-        ${elephantRememberCommand() ? `
+        ${elephantRememberCommand() && !archived ? `
         <label class="checkbox_label ssw-toggle ssw-recap ssw-elephant" for="ssw_elephant">
             <input id="ssw_elephant" type="checkbox">
             <span>${esc(t('elephant_keep_label'))}<small>${esc(t(isCard ? 'elephant_keep_hint_card' : 'elephant_keep_hint_focus'))}</small></span>
@@ -1800,7 +2248,10 @@ async function openBackDialog() {
     const popup = makePopup(root, c.POPUP_TYPE.TEXT, { okButton: false, cancelButton: t('btn_cancel'), defaultResult: c.POPUP_RESULT.CANCELLED });
     root.querySelectorAll('.ssw-option').forEach(btn => btn.addEventListener('click', () => popup.complete(Number(btn.dataset.result))));
     const result = await popup.show();
+    if (result === RETURN && archived) return exclusive(() => returnFromArchive(st));
     if (result !== A && result !== B) return;
+    const applyChanges = result === A && !!root.querySelector('#ssw_edits')?.checked;
+    const moveNotes = root.querySelector('#ssw_notes_move')?.checked ? newNotes : [];
     const wantRecap = !!root.querySelector('#ssw_recap')?.checked;
     // Only when the 1:1 messages will not be in the multi-bot chat; there the memory summarizes them itself.
     const keepInElephant = wantRecap && result === B && !!root.querySelector('#ssw_elephant')?.checked;
@@ -1836,7 +2287,7 @@ async function openBackDialog() {
         }
         const recap = await getRecap();
         if (recap === null || !elephantFirst()) return;
-        await exclusive(() => backFromCard(st, result === A, originIndex, recap, keepInElephant));
+        await exclusive(() => backFromCard(st, originIndex, { merge: result === A, recap, keepInElephant, applyChanges, moveNotes }));
     } else if (result === A) {
         const recap = await getRecap();
         if (recap === null) return;
@@ -1874,7 +2325,20 @@ async function pickOriginCard(st) {
     return result === c.POPUP_RESULT.AFFIRMATIVE ? picker.getSelected() : -1;
 }
 
-async function backFromCard(st, merge, originIndex, recap = '', keepInElephant = false) {
+/** Opens the chat an archived 1:1 part was taken from; the archive stays as it is. */
+async function returnFromArchive(st) {
+    const c = ctx();
+    const me = currentCharacter();
+    await c.saveChat();
+    for (const file of chatFileCandidates([me.avatar], st.archivedFrom)) {
+        if (!await fetchChatFile(me, file)) continue;
+        if (!await openChatOf(Number(c.characterId), file)) return toastr.error(t('err_switch'));
+        return toastr.success(t('ok_kept'));
+    }
+    toastr.error(t('err_origin_file'));
+}
+
+async function backFromCard(st, originIndex, { merge = false, recap = '', keepInElephant = false, applyChanges = false, moveNotes = [] } = {}) {
     const c = ctx();
     const origin = c.characters[originIndex];
     if (!origin) return toastr.error(t('err_switch'));
@@ -1892,14 +2356,29 @@ async function backFromCard(st, merge, originIndex, recap = '', keepInElephant =
     if (!file) return toastr.error(t('err_origin_file'));
 
     let merged = 0;
+    let changed = [];
     if (merge) {
         const base = Math.max(0, Number(st.baseLength) || 0);
         const newMessages = withAvatar(showSummarized(stripBgMarkers(structuredClone(ctx().chat.slice(base)))), st.soloAvatar ?? currentCharacter()?.avatar);
-        if (newMessages.length > 0) {
-            if (file.messages.length !== Number(st.originLength)) toastr.warning(t('warn_origin_changed'));
+        for (const m of newMessages) {
+            delete m[SRC_TAG];
+            m[PART_TAG] = partOf(st);
+        }
+        if (applyChanges) {
+            const edited = editedEarlier(st);
+            changed = applyEdits(file.messages, edited);
+            if (changed.length < edited.length) toastr.warning(t('warn_edits_skipped', { n: edited.length - changed.length }));
+        }
+        if (newMessages.length > 0 || changed.length > 0) {
+            if (newMessages.length && file.messages.length !== Number(st.originLength)) toastr.warning(t('warn_origin_changed'));
             const all = [...file.messages, ...newMessages];
             await saveChatFile(origin, originFile, file.header, all);
             merged = newMessages.length;
+            for (const { m, i } of changed) m[SRC_TAG] = { i, h: hashText(m.mes) };
+            ctx().chat.slice(base).forEach((m, k) => {
+                m[SRC_TAG] = { i: file.messages.length + k, h: hashText(m.mes) };
+                m[PART_TAG] = partOf(st);
+            });
             // Remember what was merged so a second merge does not duplicate messages.
             ctx().chatMetadata[MODULE_NAME] = {
                 ...st,
@@ -1923,13 +2402,24 @@ async function backFromCard(st, merge, originIndex, recap = '', keepInElephant =
         refreshAll();
     }
     if (!merge && keepInElephant && recap && await rememberInElephant(st.soloName, recap)) toastr.success(t('ok_elephant_note'));
+    if (moveNotes.length) {
+        let moved = 0;
+        const here = new Set(elephantNotes().map(hashText));
+        for (const note of moveNotes) {
+            if (here.has(hashText(note)) || await addElephantNote(note)) moved++;
+        }
+        toastr[moved ? 'success' : 'warning'](moved ? t('ok_notes_moved', { n: moved }) : t('err_elephant_note'));
+    }
+    if (changed.length) toastr.success(t('ok_edits', { n: changed.length }));
     if (!merge) toastr.success(t('ok_kept'));
-    else toastr.success(merged ? t('ok_merged', { n: merged }) : t('ok_nothing'));
+    else if (merged) toastr.success(t('ok_merged', { n: merged }));
+    else if (!changed.length) toastr.success(t('ok_nothing'));
 }
 
 async function backFromFocusStay(st, recap = '') {
     const c = ctx();
     const hadScene = c.chat.length > (Number(st?.startIndex) || 0);
+    tagPart(st);
     const reentry = hadScene ? makeReentry(st?.name, recap) : null;
     if (reentry) c.chatMetadata[MODULE_NAME] = reentry;
     else delete c.chatMetadata[MODULE_NAME];
@@ -2185,7 +2675,9 @@ function registerCommands() {
             name: 'solo',
             callback: async (_args, value) => {
                 const name = String(value ?? '').trim();
-                if (name && !preflightStart()) {
+                if (name && !busy && getState()?.mode === 'focus') {
+                    await exclusive(() => switchFocus(name));
+                } else if (name && !preflightStart()) {
                     await exclusive(() => startFocusMode(name, ''));
                 } else {
                     await openStartDialog();
@@ -2207,7 +2699,7 @@ function registerCommands() {
                     forceEnum: false,
                 }),
             ],
-            helpString: '<div>Solo Switch: switch to a 1:1 chat. <code>/solo</code> opens the dialog, <code>/solo Arin</code> starts one-character mode with Arin.</div>',
+            helpString: '<div>Solo Switch: switch to a 1:1 chat. <code>/solo</code> opens the dialog, <code>/solo Arin</code> starts one-character mode with Arin, or changes to Arin when that mode is already on.</div>',
         }));
     }
 
@@ -2244,6 +2736,10 @@ function onCharacterRenamed(oldAvatar, newAvatar) {
     if (s.knownNames[oldAvatar]) {
         s.knownNames[newAvatar] = s.knownNames[oldAvatar];
         delete s.knownNames[oldAvatar];
+    }
+    if (s.soloCards[oldAvatar]) {
+        s.soloCards[newAvatar] = s.soloCards[oldAvatar];
+        delete s.soloCards[oldAvatar];
     }
     s.avatarAliases[oldAvatar] = newAvatar;
     delete s.avatarAliases[newAvatar];
@@ -2342,6 +2838,7 @@ function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
     on(ev.MESSAGE_SENT, clearIntrusion);
     on(ev.MESSAGE_SWIPED, recheckIntrusion);
     on(ev.MESSAGE_UPDATED, recheckIntrusion);
+    for (const name of [ev.USER_MESSAGE_RENDERED, ev.CHARACTER_MESSAGE_RENDERED, ev.MORE_MESSAGES_LOADED, ev.MESSAGE_DELETED]) on(name, markPartsSoon);
     on(ev.MESSAGE_DELETED, () => {
         onMessagesDeleted();
         recheckIntrusion();
