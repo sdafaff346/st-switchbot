@@ -278,6 +278,37 @@ function focusName(st) {
     return String((st?.mode === 'card' ? st.soloName : st?.name) ?? '').trim();
 }
 
+const baseKey = (st) => (st.mode === 'card' ? 'baseLength' : 'startIndex');
+
+/** @type {WeakSet<object>|null} messages of the open chat from before the 1:1 part */
+let earlierMessages = null;
+
+/** Notes which messages were there before the 1:1 part, so deleting some of them can move its start. */
+function trackEarlierMessages() {
+    earlierMessages = null;
+    const st = getState();
+    const { chat } = ctx();
+    const base = Number(st?.[baseKey(st)]);
+    if (!st || !chat?.length || !Number.isFinite(base)) return;
+    // A branch made inside the earlier part is shorter than the stored start.
+    if (base > chat.length) st[baseKey(st)] = chat.length;
+    earlierMessages = new WeakSet(chat.slice(0, Math.max(0, base)));
+}
+
+/** Without this, new 1:1 messages would be counted as earlier ones after a deletion and left out when going back. */
+function onMessagesDeleted() {
+    const st = getState();
+    const { chat } = ctx();
+    if (!st || !earlierMessages) return;
+    const key = baseKey(st);
+    const before = Number(st[key]);
+    let start = 0;
+    chat.forEach((m, i) => { if (earlierMessages.has(m)) start = i + 1; });
+    if (start === before) return;
+    st[key] = start;
+    Promise.resolve(ctx().saveMetadata?.()).catch(err => console.warn(LOG, err));
+}
+
 /** Counts a finished reply against the re-entry note, and removes it when used up. */
 function consumeReentry() {
     const c = ctx();
@@ -285,6 +316,7 @@ function consumeReentry() {
     if (!meta) return;
     meta.left = Number(meta.left) - 1;
     if (meta.left <= 0) delete c.chatMetadata[MODULE_NAME];
+    renderStatus();
     Promise.resolve(c.saveMetadata?.()).catch(err => console.warn(LOG, err));
 }
 
@@ -332,8 +364,8 @@ function findOriginIndex(st) {
     return byName.length === 1 ? byName[0] : -1;
 }
 
-function copyMetadataFrom(source) {
-    const meta = getSettings().copyMetadata ? structuredClone(source ?? {}) : {};
+function copyMetadataFrom(source, copy = getSettings().copyMetadata) {
+    const meta = copy ? structuredClone(source ?? {}) : {};
     delete meta[MODULE_NAME];
     meta.integrity = ctx().uuidv4();
     return meta;
@@ -347,10 +379,24 @@ function makeHeader(metadata) {
 // every AI message in a card's chats when that card is renamed.
 const NAME_TAG = 'solo_switch_name';
 
+/**
+ * 코끼리를 생각하지마 hides messages after summarizing them. In a chat that does not get that summary
+ * the copies would be lost to the AI, so they are shown again there and can be summarized anew.
+ */
+function showSummarized(messages) {
+    for (const m of messages) {
+        if (!m?.extra) continue;
+        if (m.is_system && m.extra.lm_hidden) m.is_system = false;
+        for (const tag of ['lm_hidden', 'lm_owner', 'lm_at', 'lm_sig']) delete m.extra[tag];
+    }
+    return messages;
+}
+
 function withAvatar(messages, avatar) {
     const url = getSettings().keepAvatars ? thumb(avatar) : '';
     for (const m of messages) {
-        if (!m || m.is_user || m.is_system) continue;
+        // Hidden replies (is_system without a type) are still the card's own; real system messages have a type.
+        if (!m || m.is_user || (m.is_system && m.extra?.type)) continue;
         if (typeof m.name === 'string' && m.name) {
             m.extra = (m.extra && typeof m.extra === 'object') ? m.extra : {};
             if (!m.extra[NAME_TAG]) m.extra[NAME_TAG] = m.name;
@@ -505,7 +551,7 @@ function buildPromptText() {
         return text;
     }
     const guest = String(st?.guest ?? '').trim();
-    if (text && guest) text += '\n' + fill(GUEST_LINE, { guest, focus: focusName(st) || '{{char}}' });
+    if (guest) text += (text ? '\n' : '') + fill(GUEST_LINE, { guest, focus: focusName(st) || '{{char}}' });
     const elephant = buildElephantText(st);
     if (elephant) text = text ? `${text}\n${elephant}` : elephant;
     return text;
@@ -621,12 +667,15 @@ function elephantSecrets(memory, keys) {
     const entries = Array.isArray(memory?.ledger?.entries) ? memory.ledger.entries : [];
     const rank = (a, b) => (Number(!!b.pinned) - Number(!!a.pinned)) || ((Number(b.importance) || 0) - (Number(a.importance) || 0));
     const known = [];
-    const unknown = [];
+    let hasUnknown = false;
     entries
         .filter(e => e && e.status !== 'closed' && ELEPHANT_SECRET_CATS.has(e.cat) && Array.isArray(e.knownBy) && e.knownBy.length && String(e.key ?? '').trim())
         .sort(rank)
-        .forEach(e => (e.knownBy.some(n => keys.has(normKey(n))) ? known : unknown).push(String(e.key).trim().slice(0, 80)));
-    return { known: known.slice(0, 6), unknown: unknown.slice(0, 8) };
+        .forEach(e => {
+            if (e.knownBy.some(n => keys.has(normKey(n)))) known.push(String(e.key).trim().slice(0, 80));
+            else hasUnknown = true;
+        });
+    return { known: known.slice(0, 6), hasUnknown };
 }
 
 /** How the character refers to themself and to the user, as the memory recorded it. */
@@ -660,8 +709,9 @@ function buildElephantText(st) {
     if (String(memory.ledger?.scene?.present ?? '').trim()) {
         lines.push(`- The "Present" list in those notes is from before this scene. Only ${name}${guest ? `, ${guest}` : ''} and {{user}} are here now.`);
     }
-    const { known, unknown } = elephantSecrets(memory, keys);
-    if (unknown.length) lines.push(`- ${name} does not know these secrets; ${name} never acts on them or hints at them: ${unknown.join('; ')}.`);
+    const { known, hasUnknown } = elephantSecrets(memory, keys);
+    // The titles stay out: naming a secret here would give part of it away.
+    if (hasUnknown) lines.push(`- Anything those notes mark as known only by other people is unknown to ${name}; ${name} never acts on it or hints at it.`);
     if (known.length) lines.push(`- ${name} knows: ${known.join('; ')}.`);
     const address = elephantAddress(elephantMember(memory, names));
     if (address) lines.push(`- ${name} ${address}.`);
@@ -875,9 +925,10 @@ function plainText(text) {
 }
 
 /** "Name: text" lines from the end of the list, up to limit characters. */
-function transcript(messages, limit = MAX_SOURCE) {
+function transcript(messages, limit = MAX_SOURCE, stats = {}) {
     const lines = [];
     let size = 0;
+    stats.skipped = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
         // Messages hidden by 코끼리를 생각하지마 after it summarized them are still part of the story.
@@ -885,7 +936,10 @@ function transcript(messages, limit = MAX_SOURCE) {
         const text = plainText(m.mes);
         if (!text) continue;
         const line = `${m.name || (m.is_user ? ctx().name1 : '?')}: ${text}`;
-        if (size + line.length > limit && lines.length) break;
+        if (stats.skipped || (size + line.length > limit && lines.length)) {
+            stats.skipped++;
+            continue;
+        }
         lines.unshift(line.length > limit ? line.slice(-limit) : line);
         size += line.length + 1;
     }
@@ -918,6 +972,12 @@ function sourceAvatar(st) {
     return currentCharacter()?.avatar ?? null;
 }
 
+/** A value from an AI-written "Heading: value" line without markdown marks, or '' when it says there is none. */
+function lineValue(text) {
+    const value = String(text ?? '').replace(/\*+/g, '').trim();
+    return /^(?:none|n\/?a|없음|なし|無し|無|无|-)\.?$/i.test(value) ? '' : value;
+}
+
 /** Splits the "Other cast:" line off an extracted profile. */
 function splitCast(text) {
     const lines = String(text).split('\n');
@@ -925,7 +985,7 @@ function splitCast(text) {
     const rest = lines.filter(line => {
         const m = line.match(/^\s*[-*]?\s*\**Other cast\**\s*[:：]\s*(.*)$/i);
         if (!m) return true;
-        cast = /^none\.?$/i.test(m[1].trim()) ? '' : m[1].trim();
+        cast = lineValue(m[1]);
         return false;
     });
     return { note: rest.join('\n').trim(), cast };
@@ -950,10 +1010,16 @@ async function extractProfile(name, avatar, signal, note = '') {
     return splitCast(reply);
 }
 
+/** Tells the user when a long chat did not fit into the AI request. */
+function noticeSkipped({ skipped }) {
+    if (skipped) toastr.info(t('ai_partial', { n: skipped }), '', { timeOut: 10000 });
+}
+
 async function makeMemory(name, signal, note = '') {
     const c = ctx();
     const user = c.name1 || 'User';
-    const chat = transcript(c.chat, MAX_SOURCE);
+    const stats = {};
+    const chat = transcript(c.chat, MAX_SOURCE, stats);
     const notes = elephantSource(name, note, 'memory');
     if (!chat && !notes) throw new Error('empty chat');
     const parts = [`Character: ${name}`, `The user's character: ${user}`];
@@ -964,15 +1030,18 @@ async function makeMemory(name, signal, note = '') {
     if (chat) parts.push(`<story>\n${chat}\n</story>`);
     const reply = await askModel(fill(MEMORY_SYSTEM, { focus: name, user }), parts.join('\n\n'), signal);
     if (!reply) throw new Error('empty reply');
+    if (!signal?.aborted) noticeSkipped(stats);
     return reply;
 }
 
 async function makeRecap(name, messages, signal) {
     const user = ctx().name1 || 'User';
-    const chat = transcript(messages, MAX_SOURCE);
+    const stats = {};
+    const chat = transcript(messages, MAX_SOURCE, stats);
     if (!chat) return '';
     const reply = await askModel(fill(RECAP_SYSTEM, { focus: name, user }), `<scene>\n${chat}\n</scene>`, signal);
     if (!reply) throw new Error('empty reply');
+    if (!signal?.aborted) noticeSkipped(stats);
     return reply.slice(0, MAX_NOTE);
 }
 
@@ -984,7 +1053,7 @@ function escapeRegex(text) {
 function aliasesFromNote(note) {
     const m = String(note ?? '').match(/^\s*[-*]?\s*\**(?:Also called|다른 호칭|別名|别名)\**\s*[:：]\s*(.+)$/im);
     if (!m) return [];
-    return m[1].split(/[,，、/]/).map(x => x.replace(/\(.*?\)/g, '').trim()).filter(x => x && x.length <= 30);
+    return lineValue(m[1]).split(/[,，、/]/).map(x => x.replace(/\(.*?\)/g, '').trim()).filter(x => x && x.length <= 30);
 }
 
 /** Lines of the card's example dialogue spoken by the character ("Name: ..."), no AI call. */
@@ -1057,11 +1126,8 @@ async function withProgressPopup(message, task) {
 // ---------- other cast members in a 1:1 reply (notice only, nothing is changed) ----------
 
 function castNames(st) {
-    const name = focusName(st);
     const memory = elephantMemory();
-    const guest = String(st?.guest ?? '').trim();
-    const own = [...namesFor(name, st?.note, memory), ...(guest ? namesFor(guest, '', memory) : []), String(ctx().name1 ?? '').trim()];
-    const skip = new Set(own.filter(Boolean).map(normKey));
+    const skip = new Set(ownNames(st).map(normKey));
     const listed = String(st?.cast ?? '').split(/[,，、\n]/).map(x => x.trim());
     const avatar = st?.mode === 'card' ? resolveAvatar(st.originAvatar) : currentCharacter()?.avatar;
     const known = Array.isArray(getSettings().knownNames[avatar]) ? getSettings().knownNames[avatar] : [];
@@ -1077,19 +1143,34 @@ function castNames(st) {
     return out;
 }
 
+/** The 1:1 character's (and guest's) own names. */
+function ownNames(st) {
+    const memory = elephantMemory();
+    const guest = String(st?.guest ?? '').trim();
+    return [...namesFor(focusName(st), st?.note, memory), ...(guest ? namesFor(guest, '', memory) : []), String(ctx().name1 ?? '').trim()].filter(Boolean);
+}
+
 /** Name of another cast member who seems to speak or act in the text, or ''. */
-function findIntruder(text, names) {
-    const body = plainText(text);
+function findIntruder(text, names, own = []) {
+    const full = plainText(text);
+    // "… said" inside someone's line is only talk about that person.
+    const told = full.replace(/"[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』/g, '""');
     for (const name of names) {
         const n = escapeRegex(name);
+        // The name may be part of an own name.
+        const longer = own.filter(o => o !== name && o.includes(name));
+        const mask = (t) => longer.reduce((out, o) => out.split(o).join('\u0001'), t);
+        const body = mask(full);
+        const narration = mask(told);
+        const edge = /^[가-힣]/.test(name) ? '(?<![\\p{L}\\p{N}])' : '';
         const patterns = [
-            new RegExp(`(?:^|\\n)[\\s*_>#"“「『【\\[(-]*${n}[\\s*_\\]】」』)]*[:：]`),
-            new RegExp(`${n}(?:이|가|은|는)?\\s*(?:말했|말한다|대답했|대답한다|외쳤|소리쳤|속삭였|중얼거렸|물었|묻는다)`),
-            new RegExp(`(?:^|[^\\p{L}])${n}\\s+(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|muttered|mutters)\\b`, 'iu'),
-            new RegExp(`${n}(?:は|が)?(?:言った|答えた|叫んだ|囁いた|呟いた|尋ねた)`),
-            new RegExp(`${n}(?:说|道|问道|喊道|低声说)`),
+            [body, new RegExp(`(?:^|\\n)[\\s*_>#"“「『【\\[(-]*${n}[\\s*_\\]】」』)]*[:：]`)],
+            [narration, new RegExp(`${edge}${n}(?:이|가|은|는)?\\s*(?:말했|말한다|대답했|대답한다|외쳤|소리쳤|속삭였|중얼거렸|물었|묻는다)(?!던|었)`, 'u')],
+            [narration, new RegExp(`(?:^|[^\\p{L}])${n}\\s+(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|muttered|mutters)\\b`, 'iu')],
+            [narration, new RegExp(`${n}(?:は|が)?(?:言った|答えた|叫んだ|囁いた|呟いた|尋ねた)`)],
+            [narration, new RegExp(`${n}(?:说|道(?![歉理路具德])|问道|喊道|低声说)`)],
         ];
-        if (patterns.some(re => re.test(body))) return name;
+        if (patterns.some(([part, re]) => re.test(part))) return name;
     }
     return '';
 }
@@ -1103,19 +1184,29 @@ function checkIntrusion(mesId) {
         const id = Number(mesId);
         const msg = c.chat[id];
         if (msg && !msg.is_user && !msg.is_system && id === c.chat.length - 1) {
-            const name = findIntruder(msg.mes, castNames(st));
+            const name = findIntruder(msg.mes, castNames(st), ownNames(st));
             if (name) intrusion = { chatId: c.getCurrentChatId(), mesId: id, name };
         }
     }
     if (before || intrusion) renderChip();
 }
 
+/** The notice is about the last reply; look again when that reply was swiped, edited or deleted. */
+function recheckIntrusion() {
+    if (intrusion) checkIntrusion(ctx().chat.length - 1);
+}
+
+function clearIntrusion() {
+    if (!intrusion) return;
+    intrusion = null;
+    renderChip();
+}
+
 /** Asks for another reply as a new swipe, so the current one is kept. */
 function swipeLastReply() {
     const btn = document.querySelector('#chat .mes.last_mes .swipe_right');
     if (!btn) return toastr.info(t('intrusion_no_swipe'));
-    intrusion = null;
-    renderChip();
+    clearIntrusion();
     btn.click();
 }
 
@@ -1125,10 +1216,13 @@ function renderChip() {
     document.getElementById('solo_switch_chip')?.remove();
     document.getElementById('solo_switch_warn')?.remove();
     const st = getState();
-    if (!st || !getSettings().showChip) return;
     const sendForm = document.getElementById('send_form');
-    if (!sendForm?.parentElement) return;
+    if (!st || !sendForm?.parentElement) return;
+    if (getSettings().showChip) renderStateChip(st, sendForm);
+    renderIntrusion(sendForm);
+}
 
+function renderStateChip(st, sendForm) {
     const isCard = st.mode === 'card';
     const name = isCard ? st.soloName : st.name;
     const me = currentCharacter();
@@ -1144,7 +1238,9 @@ function renderChip() {
     chip.querySelector('.ssw-chip-back').addEventListener('click', () => openBackDialog());
 
     sendForm.parentElement.insertBefore(chip, sendForm);
+}
 
+function renderIntrusion(sendForm) {
     const c = ctx();
     if (intrusion && intrusion.chatId === c.getCurrentChatId() && intrusion.mesId === c.chat.length - 1) {
         const warn = document.createElement('div');
@@ -1155,7 +1251,7 @@ function renderChip() {
             <button type="button" class="ssw-chip-swipe"><i class="fa-solid fa-chevron-right"></i><span>${esc(t('intrusion_swipe'))}</span></button>
             <button type="button" class="ssw-chip-dismiss" title="${esc(t('intrusion_dismiss'))}"><i class="fa-solid fa-xmark"></i></button>`;
         warn.querySelector('.ssw-chip-swipe').addEventListener('click', () => swipeLastReply());
-        warn.querySelector('.ssw-chip-dismiss').addEventListener('click', () => { intrusion = null; renderChip(); });
+        warn.querySelector('.ssw-chip-dismiss').addEventListener('click', () => clearIntrusion());
         sendForm.parentElement.insertBefore(warn, sendForm);
     }
 }
@@ -1195,6 +1291,7 @@ function renderMenu() {
 }
 
 function refreshAll() {
+    trackEarlierMessages();
     applyPrompt();
     try { renderChip(); } catch (err) { console.warn(LOG, err); }
     try { renderStatus(); } catch (err) { console.warn(LOG, err); }
@@ -1255,6 +1352,8 @@ function buildCardPicker(candidates, { onPick } = {}) {
     const render = () => {
         const q = input.value.trim().toLowerCase();
         const matches = candidates.filter(({ ch }) => !q || String(ch.name).toLowerCase().includes(q));
+        // A card the search hides must not stay picked.
+        if (!matches.slice(0, MAX_LIST).some(({ i }) => i === selected)) selected = -1;
         if (!candidates.length || !matches.length) {
             list.innerHTML = `<div class="ssw-empty">${esc(t(candidates.length ? 'no_match' : 'no_cards'))}</div>`;
             return;
@@ -1413,6 +1512,7 @@ async function openStartDialog() {
         },
     });
     const result = await popup.show();
+    extractBtn._sswAbort?.abort();
     if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
 
     s.lastTab = tab;
@@ -1439,7 +1539,8 @@ async function startCardMode(soloIndex) {
     if (!origin || !solo || !originFile) return toastr.warning(t('err_nochar'));
 
     await c.saveChat();
-    const messages = withAvatar(stripBgMarkers(structuredClone(ctx().chat)), origin.avatar);
+    const copies = stripBgMarkers(structuredClone(ctx().chat));
+    const messages = withAvatar(getSettings().copyMetadata ? copies : showSummarized(copies), origin.avatar);
     const meta = copyMetadataFrom(ctx().chatMetadata);
     meta[MODULE_NAME] = {
         mode: 'card',
@@ -1523,13 +1624,14 @@ async function openNotesDialog() {
             <label class="ssw-label" for="ssw_n_memory">${esc(t('notes_memory', { name }))}</label>
             <button type="button" class="menu_button menu_button_icon ssw-mini ssw-n-memory" title="${esc(t('memory_hint'))}"><i class="fa-solid fa-wand-magic-sparkles"></i><span>${esc(t('btn_memory'))}</span></button>
         </div>
-        <textarea id="ssw_n_memory" class="text_pole" rows="5" maxlength="${MAX_NOTE}" placeholder="${esc(t('notes_memory_ph'))}"></textarea>
+        <textarea id="ssw_n_memory" class="text_pole" rows="5" maxlength="${MAX_NOTE}" placeholder="${esc(t('notes_memory_ph', { name }))}"></textarea>
 
         <label class="ssw-label" for="ssw_n_cast">${esc(t('notes_cast'))}</label>
         <input id="ssw_n_cast" type="text" class="text_pole" maxlength="500" autocomplete="off" placeholder="${esc(t('notes_cast_ph'))}">
         <small class="ssw-muted">${esc(t('notes_ai_hint'))}</small>`;
 
     const $ = (sel) => root.querySelector(sel);
+    const stopAi = () => root.querySelectorAll('.ssw-n-extract, .ssw-n-memory').forEach(b => b._sswAbort?.abort());
     const nameInput = $('#ssw_n_name');
     const guestInput = $('#ssw_n_guest');
     const noteInput = $('#ssw_n_note');
@@ -1545,7 +1647,8 @@ async function openNotesDialog() {
         const next = nameInput.value.trim();
         if (!next) return toastr.warning(t('err_noname'));
         if (next === name) return;
-        // Notes and memory belong to the previous character.
+        // Notes and memory belong to the previous character, and so does a request still running.
+        stopAi();
         name = next;
         noteInput.value = '';
         memoryInput.value = '';
@@ -1592,8 +1695,21 @@ async function openNotesDialog() {
         toastr.success(t('ok_memory', { name }));
     });
 
-    const popup = makePopup(root, c.POPUP_TYPE.CONFIRM, { okButton: t('btn_save'), cancelButton: t('btn_cancel') });
+    const popup = makePopup(root, c.POPUP_TYPE.CONFIRM, {
+        okButton: t('btn_save'),
+        cancelButton: t('btn_cancel'),
+        // A name that was typed but not switched to would be dropped without a word.
+        onClosing: (p) => {
+            if (p.result !== c.POPUP_RESULT.AFFIRMATIVE || !nameInput) return true;
+            const typed = nameInput.value.trim();
+            if (typed === name) return true;
+            toastr.warning(typed ? t('err_switch_first', { next: typed, name }) : t('err_noname'));
+            nameInput.focus();
+            return false;
+        },
+    });
     const result = await popup.show();
+    stopAi();
     if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
 
     // The chat may have changed while the popup was open.
@@ -1778,7 +1894,7 @@ async function backFromCard(st, merge, originIndex, recap = '', keepInElephant =
     let merged = 0;
     if (merge) {
         const base = Math.max(0, Number(st.baseLength) || 0);
-        const newMessages = withAvatar(stripBgMarkers(structuredClone(ctx().chat.slice(base))), st.soloAvatar ?? currentCharacter()?.avatar);
+        const newMessages = withAvatar(showSummarized(stripBgMarkers(structuredClone(ctx().chat.slice(base)))), st.soloAvatar ?? currentCharacter()?.avatar);
         if (newMessages.length > 0) {
             if (file.messages.length !== Number(st.originLength)) toastr.warning(t('warn_origin_changed'));
             const all = [...file.messages, ...newMessages];
@@ -1833,7 +1949,7 @@ async function backFromFocusSplit(st, recap = '', keepInElephant = false) {
 
     if (chat.length > start) {
         // The archive keeps the full history so it can be continued later, still in 1:1 mode.
-        const meta = copyMetadataFrom(ctx().chatMetadata);
+        const meta = copyMetadataFrom(ctx().chatMetadata, true);
         meta[MODULE_NAME] = { ...st, archivedFrom: c.getCurrentChatId() };
         archiveName = newFileName(me.name, `1on1 ${st.name}`);
         await saveChatFile(me, archiveName, makeHeader(meta), stripBgMarkers(structuredClone(chat)));
@@ -1864,9 +1980,8 @@ function addMenuItem() {
     item.className = 'list-group-item flex-container flexGap5 interactable';
     item.tabIndex = 0;
     item.innerHTML = '<div class="fa-solid fa-user-group extensionsMenuExtensionButton"></div><span></span>';
-    const run = () => (getState() ? openBackDialog() : openStartDialog());
-    item.addEventListener('click', run);
-    item.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+    // SillyTavern turns Enter on .interactable elements into a click.
+    item.addEventListener('click', () => (getState() ? openBackDialog() : openStartDialog()));
     menu.appendChild(item);
     renderMenu();
 }
@@ -1874,7 +1989,8 @@ function addMenuItem() {
 function buildSettingsPanel(open = false) {
     const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!container) return;
-    document.getElementById('solo_switch_settings')?.remove();
+    const old = document.getElementById('solo_switch_settings');
+    const detailsOpen = !!old?.querySelector('.ssw-details')?.open;
 
     const s = getSettings();
     const langOptions = [`<option value="auto">${esc(t('set_lang_auto'))}</option>`]
@@ -1948,7 +2064,9 @@ function buildSettingsPanel(open = false) {
             </div>
         </div>
     </div>`;
-    container.insertAdjacentHTML('beforeend', html);
+    // Rebuilt in place (language change), so the panel does not jump to the end of the list.
+    if (old) old.outerHTML = html;
+    else container.insertAdjacentHTML('beforeend', html);
 
     const el = (id) => document.getElementById(id);
     const save = () => { ctx().saveSettingsDebounced(); applyPrompt(); };
@@ -1980,7 +2098,7 @@ function buildSettingsPanel(open = false) {
     el('solo_switch_copy_meta').addEventListener('change', (e) => { s.copyMetadata = e.target.checked; save(); });
     el('solo_switch_avatars').addEventListener('change', (e) => { s.keepAvatars = e.target.checked; save(); });
     el('solo_switch_bridge').addEventListener('change', (e) => { s.bridgeNote = e.target.checked; save(); });
-    el('solo_switch_reentry').addEventListener('change', (e) => { s.reentryNote = e.target.checked; save(); });
+    el('solo_switch_reentry').addEventListener('change', (e) => { s.reentryNote = e.target.checked; save(); renderStatus(); });
     el('solo_switch_intrusion').addEventListener('change', (e) => {
         s.detectIntrusion = e.target.checked;
         if (!s.detectIntrusion) intrusion = null;
@@ -2013,22 +2131,43 @@ function buildSettingsPanel(open = false) {
     el('solo_switch_focus_prompt').addEventListener('input', (e) => { s.focusPrompt = e.target.value; save(); });
     el('solo_switch_bridge_prompt').addEventListener('input', (e) => { s.bridgePrompt = e.target.value; save(); });
     el('solo_switch_reentry_prompt').addEventListener('input', (e) => { s.reentryPrompt = e.target.value; save(); });
-    el('solo_switch_reset').addEventListener('click', () => {
-        s.depth = defaultSettings.depth;
-        s.profileDepth = defaultSettings.profileDepth;
-        s.focusPrompt = DEFAULT_FOCUS_PROMPT;
-        s.bridgePrompt = DEFAULT_BRIDGE_PROMPT;
-        s.reentryPrompt = DEFAULT_REENTRY_PROMPT;
+    const promptDefaults = {
+        depth: defaultSettings.depth,
+        profileDepth: defaultSettings.profileDepth,
+        reentryCount: defaultSettings.reentryCount,
+        focusPrompt: DEFAULT_FOCUS_PROMPT,
+        bridgePrompt: DEFAULT_BRIDGE_PROMPT,
+        reentryPrompt: DEFAULT_REENTRY_PROMPT,
+    };
+    const setPrompts = (values) => {
+        Object.assign(s, values);
         el('solo_switch_depth').value = String(s.depth);
         el('solo_switch_profile_depth').value = String(s.profileDepth);
+        el('solo_switch_reentry_count').value = String(s.reentryCount);
         el('solo_switch_focus_prompt').value = s.focusPrompt;
         el('solo_switch_bridge_prompt').value = s.bridgePrompt;
         el('solo_switch_reentry_prompt').value = s.reentryPrompt;
         save();
+        renderElephantState();
+    };
+    el('solo_switch_reset').addEventListener('click', async () => {
+        const keys = Object.keys(promptDefaults);
+        if (keys.every(k => s[k] === promptDefaults[k])) return toastr.info(t('reset_same'));
+        if (!await ctx().Popup.show.confirm(t('set_reset'), t('confirm_reset'))) return;
+        const before = Object.fromEntries(keys.map(k => [k, s[k]]));
+        setPrompts(promptDefaults);
+        toastr.success(t('ok_reset'), '', {
+            timeOut: 15000,
+            onclick: () => {
+                setPrompts(before);
+                toastr.info(t('ok_reset_undo'));
+            },
+        });
     });
 
     if (open) {
         const drawer = el('solo_switch_settings');
+        drawer.querySelector('.ssw-details').open = detailsOpen;
         drawer.querySelector('.inline-drawer-content').style.display = 'block';
         drawer.querySelector('.inline-drawer-icon')?.classList.replace('down', 'up');
         drawer.querySelector('.inline-drawer-icon')?.classList.replace('fa-circle-chevron-down', 'fa-circle-chevron-up');
@@ -2178,11 +2317,12 @@ function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
     // The prompt is rebuilt for every generation, before SillyTavern assembles it.
     const onGeneration = (type, _options, dryRun) => {
         currentGenType = type || 'normal';
-        if (!dryRun) countingReply = REPLY_GEN_TYPES.has(currentGenType);
+        // A quiet request another extension makes in the middle of a reply must not cancel the count.
+        if (!dryRun && REPLY_GEN_TYPES.has(currentGenType)) countingReply = true;
         applyPrompt();
     };
     const onGenerationDone = () => {
-        countingReply = false;
+        if (currentGenType !== 'quiet') countingReply = false;
         currentGenType = null;
         applyPrompt();
     };
@@ -2199,6 +2339,13 @@ function onRenamedInPastChat(chatData, oldAvatar, newAvatar) {
     on(ev.GENERATION_ENDED, onGenerationDone);
     on(ev.GENERATION_STOPPED, onGenerationDone);
     on(ev.MESSAGE_RECEIVED, onMessageReceived);
+    on(ev.MESSAGE_SENT, clearIntrusion);
+    on(ev.MESSAGE_SWIPED, recheckIntrusion);
+    on(ev.MESSAGE_UPDATED, recheckIntrusion);
+    on(ev.MESSAGE_DELETED, () => {
+        onMessagesDeleted();
+        recheckIntrusion();
+    });
     on(ev.CHAT_RENAMED, onChatRenamed);
     on(ev.CHARACTER_RENAMED, onCharacterRenamed);
     on(ev.CHARACTER_RENAMED_IN_PAST_CHAT, onRenamedInPastChat);

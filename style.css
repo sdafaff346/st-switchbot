@@ -15,6 +15,15 @@
     --ssw-radius: 12px;
 }
 
+/* Themes with a light accent color need dark text on it. */
+@supports (color: oklch(from red l c h)) {
+    .ssw,
+    .ssw-chip-bar,
+    .ssw-settings {
+        --ssw-on-accent: var(--salty-on-accent, oklch(from var(--ssw-accent) clamp(0, (0.75 - l) * 1000, 1) 0 0 / 1));
+    }
+}
+
 /* ---------- popup layout ---------- */
 
 .ssw-popup .popup-content:has(> .ssw) {
@@ -605,6 +614,8 @@ body.ssw-busy .ssw-chip-bar .ssw-chip-back {
     padding: 3px 10px;
     font-size: 0.85em;
     width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .ssw .ssw-running {
