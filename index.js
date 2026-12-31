@@ -50,6 +50,10 @@ const DEFAULT_REENTRY_PROMPT = '[OOC: The private scene between {{focus}} and {{
 
 const RECAP_LINE = 'What happened in that private scene (known only to {{focus}} and {{user}}):\n{{recap}}';
 
+// When the 1:1 part had several scenes with different people.
+const APART_LINE = '[OOC: Those were separate private scenes. {{focus}}: each of them knows only the scenes they were in themselves, not the others\', unless someone tells them.]';
+const APART_RECAP_LINE = 'What happened in those separate private scenes (each one known only to the people named for it and {{user}}):\n{{recap}}';
+
 const GUEST_LINE = '[OOC: {{guest}} has joined the scene for now because {{user}} brought them in. '
     + '{{guest}} may speak and act until they leave; {{focus}} stays the main character.]';
 
@@ -283,11 +287,36 @@ function getReentry() {
     return meta;
 }
 
-function makeReentry(name, recap) {
+/**
+ * The 1:1 messages grouped by who was there: another character or a guest makes another scene.
+ * @returns {{people: string[], messages: any[]}[]}
+ */
+function scenesOf(st) {
+    const start = startOf(st);
+    if (start < 0) return [];
+    const now = partOf(st);
+    const scenes = new Map();
+    for (const m of ctx().chat.slice(start)) {
+        const part = m?.[PART_TAG] ?? now;
+        const people = [part.name, part.guest].filter(Boolean);
+        const key = people.map(normKey).join('|');
+        if (!scenes.has(key)) scenes.set(key, { people, messages: [] });
+        scenes.get(key).messages.push(m);
+    }
+    return [...scenes.values()];
+}
+
+function peopleIn(scenes) {
+    const byKey = new Map(scenes.flatMap(x => x.people).map(n => [normKey(n), n]));
+    return [...byKey.values()].join(', ');
+}
+
+function makeReentry(scenes, recap) {
     const s = getSettings();
     const count = Math.min(20, Math.max(0, Number(s.reentryCount) || 0));
-    if (!s.reentryNote || !count || !String(name ?? '').trim()) return null;
-    return { mode: 'reentry', name: String(name).trim(), left: count, recap: String(recap ?? '').slice(0, MAX_NOTE), createdAt: Date.now() };
+    const name = peopleIn(scenes);
+    if (!s.reentryNote || !count || !name) return null;
+    return { mode: 'reentry', name, left: count, recap: String(recap ?? '').slice(0, MAX_NOTE), createdAt: Date.now(), ...(scenes.length > 1 ? { apart: true } : {}) };
 }
 
 /** The 1:1 character's name in either mode. */
@@ -297,6 +326,23 @@ function focusName(st) {
 
 const baseKey = (st) => (st.mode === 'card' ? 'baseLength' : 'startIndex');
 
+/** Index of the first 1:1 message, or -1 when the stored value is missing or cannot be right. */
+function startOf(st) {
+    const start = st?.[baseKey(st)];
+    return Number.isInteger(start) && start >= 0 && start <= ctx().chat.length ? start : -1;
+}
+
+/** Tells later whether the same 1:1 part is still open: dialogs and AI requests take time. */
+function placeGuard(st) {
+    const chatId = ctx().getCurrentChatId();
+    const avatar = currentCharacter()?.avatar;
+    const { mode, createdAt } = st;
+    return () => {
+        const now = getState();
+        return now?.mode === mode && now.createdAt === createdAt && ctx().getCurrentChatId() === chatId && currentCharacter()?.avatar === avatar;
+    };
+}
+
 /** @type {WeakSet<object>|null} messages of the open chat from before the 1:1 part */
 let earlierMessages = null;
 
@@ -305,7 +351,7 @@ function trackEarlierMessages() {
     earlierMessages = null;
     const st = getState();
     const { chat } = ctx();
-    const base = Number(st?.[baseKey(st)]);
+    const base = st?.[baseKey(st)];
     if (!st || !chat?.length || !Number.isFinite(base)) return;
     // A branch made inside the earlier part is shorter than the stored start.
     if (base > chat.length) st[baseKey(st)] = chat.length;
@@ -344,12 +390,16 @@ function currentCharacter() {
     return c.characters[c.characterId] ?? null;
 }
 
-/** Follows card renames recorded by onCharacterRenamed. */
-function resolveAvatar(avatar) {
+/** The names a card's picture file has had since, following the renames recorded by onCharacterRenamed. */
+function avatarChain(avatar) {
     const aliases = getSettings().avatarAliases;
-    let target = avatar;
-    for (let hop = 0; hop < 10 && target && aliases[target]; hop++) target = aliases[target];
-    return target;
+    const chain = [avatar];
+    for (let next = aliases[avatar]; next && !chain.includes(next); next = aliases[next]) chain.push(next);
+    return chain;
+}
+
+function resolveAvatar(avatar) {
+    return avatarChain(avatar).at(-1);
 }
 
 function chatAliasKey(avatar, file) {
@@ -361,24 +411,64 @@ function chatFileCandidates(avatars, file) {
     const aliases = getSettings().chatAliases;
     const found = [];
     let current = file;
-    for (let hop = 0; hop < 10; hop++) {
+    for (;;) {
         const next = avatars.map(a => aliases[chatAliasKey(a, current)]).find(Boolean);
-        if (!next || next === current || found.includes(next)) break;
+        if (!next || next === file || found.includes(next)) break;
         found.unshift(next);
         current = next;
     }
     return [...found, file];
 }
 
+/** The multi-character card by file name, rename or name. findOrigin checks that the chat is the right one. */
 function findOriginIndex(st) {
     const list = ctx().characters;
-    const byAvatar = list.findIndex(ch => ch?.avatar === st.originAvatar);
-    if (byAvatar >= 0) return byAvatar;
-    const renamed = resolveAvatar(st.originAvatar);
-    const byAlias = renamed && renamed !== st.originAvatar ? list.findIndex(ch => ch?.avatar === renamed) : -1;
-    if (byAlias >= 0) return byAlias;
-    const byName = list.map((ch, i) => (ch?.name === st.originName ? i : -1)).filter(i => i >= 0);
-    return byName.length === 1 ? byName[0] : -1;
+    const only = (found) => (found.length === 1 ? found[0] : -1);
+    const where = (test) => list.map((ch, i) => (ch && test(ch) ? i : -1)).filter(i => i >= 0);
+    const chain = avatarChain(st.originAvatar);
+    const byFile = where(ch => chain.includes(ch.avatar));
+    // Another card can have taken over the old file name; then the card's name decides.
+    if (byFile.length > 1) return only(byFile.filter(i => list[i].name === st.originName));
+    return byFile.length ? byFile[0] : only(where(ch => ch.name === st.originName));
+}
+
+/** Whether a chat file is the one this 1:1 was copied from. */
+function isOriginChat(st, data) {
+    const id = data.header?.chat_metadata?.integrity;
+    if (st.originId && id) return st.originId === id;
+    // Chats started before v1.4.1 did not note the id, so the copied texts are compared.
+    const copied = ctx().chat.slice(0, Math.max(0, startOf(st))).map(m => m?.mes);
+    const there = new Set(data.messages.map(m => m?.mes));
+    return copied.filter(mes => there.has(mes)).length * 2 >= copied.length;
+}
+
+function originInfo(index, file, data) {
+    // 1:1 messages an interrupted merge has already put there are not a change.
+    const mine = new Set(ctx().chat.slice(Math.max(0, startOf(getState()))).map(m => m?.[MSG_ID]).filter(Boolean));
+    return {
+        index,
+        avatar: ctx().characters[index].avatar,
+        file,
+        id: data.header?.chat_metadata?.integrity,
+        digest: digestOf(data.messages),
+        others: data.messages.filter(m => !mine.has(m?.[MSG_ID])),
+    };
+}
+
+/** The card and chat file this 1:1 was copied from, or null when that is not certain. */
+async function findOrigin(st) {
+    const list = ctx().characters;
+    const chain = avatarChain(st.originAvatar);
+    const cards = new Set([findOriginIndex(st), ...list.map((ch, i) => (ch && (chain.includes(ch.avatar) || ch.name === st.originName) ? i : -1))]);
+    for (const index of cards) {
+        const card = list[index];
+        if (!card) continue;
+        for (const file of chatFileCandidates([...new Set([...chain, card.avatar])], st.originFile)) {
+            const data = await fetchChatFile(card, file);
+            if (data && isOriginChat(st, data)) return originInfo(index, file, data);
+        }
+    }
+    return null;
 }
 
 async function postJson(url, body) {
@@ -395,10 +485,22 @@ async function postJson(url, body) {
 // ---------- marks on messages ----------
 // Kept on the message itself, not in extra: SillyTavern swaps extra when a message is swiped.
 
-// Which 1:1 part a message belongs to ({ id, name }), for the start and end lines in the chat.
+// Which 1:1 part a message belongs to ({ id, name, guest }), for the start and end lines in the chat.
 const PART_TAG = 'solo_switch_part';
 // In a copied chat: where the message is in the multi-character chat and a hash of its text there ({ i, h }).
 const SRC_TAG = 'solo_switch_src';
+// The same id on a message and its copy, so a message is found again whatever happened around it.
+const MSG_ID = 'solo_switch_id';
+
+/** Gives the messages from this index on an id. SillyTavern's "copy message" also copies the id, so a repeated one is replaced. */
+function ensureIds(messages, from = 0) {
+    const seen = new Set();
+    messages.forEach((m, i) => {
+        if (!m) return;
+        if (i >= from && (!m[MSG_ID] || seen.has(m[MSG_ID]))) m[MSG_ID] = ctx().uuidv4();
+        if (m[MSG_ID]) seen.add(m[MSG_ID]);
+    });
+}
 
 function hashText(text) {
     let a = 0xdeadbeef;
@@ -411,16 +513,22 @@ function hashText(text) {
     return (a >>> 0).toString(36) + (b >>> 0).toString(36);
 }
 
+/** Changes when a message text was added, removed or edited. */
+function digestOf(messages) {
+    return hashText(messages.map(m => m?.mes ?? '').join('\u0001'));
+}
+
 function partOf(st) {
     const name = focusName(st);
-    return { id: `${st.createdAt ?? 0}:${name}`, name };
+    const guest = String(st.guest ?? '').trim();
+    return { id: `${st.createdAt ?? 0}:${name}`, name, ...(guest ? { guest } : {}) };
 }
 
 /** Marks the 1:1 messages of the open chat that have no mark yet. */
 function tagPart(st) {
-    const start = Number(st?.[baseKey(st)]);
-    if (!Number.isFinite(start)) return;
-    for (const m of ctx().chat.slice(Math.max(0, start))) if (m && !m[PART_TAG]) m[PART_TAG] = partOf(st);
+    const start = startOf(st);
+    if (start < 0) return;
+    for (const m of ctx().chat.slice(start)) if (m && !m[PART_TAG]) m[PART_TAG] = partOf(st);
 }
 
 let partTimer = null;
@@ -436,8 +544,8 @@ function markPartsSoon() {
 function markParts() {
     const { chat } = ctx();
     const st = getState();
-    const start = st ? Number(st[baseKey(st)]) : NaN;
-    const now = st ? partOf(st) : null;
+    const start = st ? startOf(st) : -1;
+    const now = start >= 0 ? partOf(st) : null;
     const at = (i) => chat[i]?.[PART_TAG] ?? (now && chat[i] && i >= start ? now : null);
     document.querySelectorAll('#chat .mes[mesid]').forEach(el => {
         const i = Number(el.getAttribute('mesid'));
@@ -455,8 +563,20 @@ function markParts() {
 
 /** Copied messages the user edited or swiped in the 1:1 chat. */
 function editedEarlier(st) {
-    const base = Math.max(0, Number(st?.baseLength) || 0);
-    return ctx().chat.slice(0, base).filter(m => m?.[SRC_TAG]?.h && m[SRC_TAG].h !== hashText(m.mes));
+    return ctx().chat.slice(0, Math.max(0, startOf(st))).filter(m => m?.[SRC_TAG]?.h && m[SRC_TAG].h !== hashText(m.mes));
+}
+
+/** Where the original of a copied message is now, or -1 when that is not certain. */
+function findOriginal(messages, m) {
+    const { i, h } = m[SRC_TAG];
+    if (m[MSG_ID]) {
+        const at = messages.map((x, k) => (x?.[MSG_ID] === m[MSG_ID] ? k : -1)).filter(k => k >= 0);
+        return at.length === 1 ? at[0] : -1;
+    }
+    // Copies made by v1.4.0 have no id: only the same place, text and time count.
+    const old = messages[i];
+    const sameTime = old?.send_date === m.send_date || (m.swipe_info ?? []).some(x => x?.send_date === old?.send_date);
+    return old && hashText(old.mes) === h && sameTime ? i : -1;
 }
 
 /**
@@ -467,14 +587,15 @@ function editedEarlier(st) {
 function applyEdits(messages, edited) {
     const done = [];
     for (const m of edited) {
-        const { i, h } = m[SRC_TAG];
-        let at = messages[i] && hashText(messages[i].mes) === h ? i : -1;
-        if (at < 0) {
-            const same = messages.map((x, k) => (hashText(x?.mes) === h ? k : -1)).filter(k => k >= 0);
-            if (same.length === 1) at = same[0];
-        }
+        const at = findOriginal(messages, m);
         const old = messages[at];
         if (!old || !!old.is_user !== !!m.is_user) continue;
+        // Already there from an earlier try.
+        if (old.mes === m.mes) {
+            done.push({ m, i: at });
+            continue;
+        }
+        if (hashText(old.mes) !== m[SRC_TAG].h) continue;
         const extra = { ...(old.extra ?? {}) };
         // These describe the old text.
         for (const key of ['display_text', 'token_count', 'reasoning', 'reasoning_duration', 'reasoning_display_text']) delete extra[key];
@@ -612,6 +733,47 @@ async function saveChatFile(character, fileName, header, messages) {
         try { detail = JSON.stringify(await res.json()); } catch { /* ignore */ }
         throw new Error(`save chat failed: ${res.status} ${detail}`);
     }
+    if (!isSaved(await fetchChatFile(character, fileName), messages, header.chat_metadata?.[MODULE_NAME])) throw new Error('the saved chat file is not complete');
+}
+
+/** Compares a chat file with what should be in it: texts, our marks and our state. */
+function isSaved(file, messages, state) {
+    const marks = (m) => JSON.stringify([m?.mes, m?.[MSG_ID], m?.[PART_TAG], m?.[SRC_TAG]]);
+    return !!file && file.messages.length === messages.length
+        && file.messages.every((m, i) => marks(m) === marks(messages[i]))
+        && JSON.stringify(file.header?.chat_metadata?.[MODULE_NAME]) === JSON.stringify(state);
+}
+
+/** Saves the open chat and reads it back: SillyTavern's own save does not tell its caller when it failed. */
+async function saveOpenChat() {
+    const me = currentCharacter();
+    const chatId = ctx().getCurrentChatId();
+    // The second try is for a message that arrived while the first was being checked.
+    for (let i = 0; i < 2; i++) {
+        await ctx().saveChat();
+        const file = await fetchChatFile(me, chatId);
+        if (ctx().getCurrentChatId() !== chatId || currentCharacter()?.avatar !== me.avatar) throw new Error('another chat was opened');
+        if (isSaved(file, ctx().chat, ctx().chatMetadata[MODULE_NAME])) return;
+    }
+    throw new Error('the chat was not saved');
+}
+
+function putState(state) {
+    if (state) ctx().chatMetadata[MODULE_NAME] = state;
+    else delete ctx().chatMetadata[MODULE_NAME];
+}
+
+/** Saves a new state (null removes it) with the open chat, and puts the old one back when that fails. */
+async function saveState(next) {
+    const meta = ctx().chatMetadata;
+    const before = meta[MODULE_NAME];
+    putState(next);
+    try {
+        await saveOpenChat();
+    } catch (err) {
+        if (ctx().chatMetadata === meta) putState(before);
+        throw err;
+    }
 }
 
 function safeFilePart(text) {
@@ -688,7 +850,8 @@ function buildPromptText() {
         if (!re || !s.reentryNote) return '';
         text = fill(s.reentryPrompt || DEFAULT_REENTRY_PROMPT, { focus: re.name });
         const recap = String(re.recap ?? '').trim();
-        if (recap) text += '\n' + fill(RECAP_LINE, { focus: re.name, recap });
+        if (re.apart) text += '\n' + fill(APART_LINE, { focus: re.name });
+        if (recap) text += '\n' + fill(re.apart ? APART_RECAP_LINE : RECAP_LINE, { focus: re.name, recap });
         return text;
     }
     const guest = String(st?.guest ?? '').trim();
@@ -1025,6 +1188,11 @@ const RECAP_SYSTEM = 'Summarize what happened between {{focus}} and {{user}} in 
     + 'Output at most 6 short bullets in the same language as the story, including changes in their relationship '
     + 'and {{focus}}\'s feelings at the end. Output only the bullets.';
 
+const SCENES_RECAP_SYSTEM = 'The input has separate private scenes from a role-play. Each one lists who was present with {{user}}. '
+    + 'Summarize every scene on its own, in the order given: first a line with the names of the people present and a colon, '
+    + 'then at most 4 short bullets in the same language as the story, including changes in their relationship with {{user}} and their feelings at the end. '
+    + 'People know only the scenes they were present in: never mix scenes or say that someone knows about a scene they were not in. Output only the summaries.';
+
 function cleanReply(text) {
     return String(text ?? '')
         .replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
@@ -1048,6 +1216,13 @@ function abortable(promise, signal) {
     });
 }
 
+/** Only this way of asking takes a signal; SillyTavern's generateRaw keeps running after a cancel. */
+function canCancelAi() {
+    const c = ctx();
+    const svc = c.ChatCompletionService;
+    return c.mainApi === 'openai' && typeof svc?.presetToGeneratePayload === 'function' && typeof svc?.sendRequest === 'function';
+}
+
 /**
  * One side request to the model the user has connected.
  * Chat Completion: the request goes straight to the backend with the current connection settings, so it
@@ -1057,8 +1232,8 @@ function abortable(promise, signal) {
  */
 async function askModel(system, user, signal) {
     const c = ctx();
-    const svc = c.ChatCompletionService;
-    if (c.mainApi === 'openai' && typeof svc?.presetToGeneratePayload === 'function' && typeof svc?.sendRequest === 'function') {
+    if (canCancelAi()) {
+        const svc = c.ChatCompletionService;
         const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
         const model = typeof c.getChatCompletionModel === 'function' ? c.getChatCompletionModel() : undefined;
         const payload = await svc.presetToGeneratePayload({}, {}, { messages, model, stream: false });
@@ -1249,14 +1424,19 @@ async function makeMemory(name, signal, note = '', avatar = null) {
     return reply;
 }
 
-async function makeRecap(name, messages, signal) {
+async function makeRecap(scenes, signal) {
     const user = ctx().name1 || 'User';
-    const stats = {};
-    const chat = transcript(messages, MAX_SOURCE, stats);
-    if (!chat) return '';
-    const reply = await askModel(fill(RECAP_SYSTEM, { focus: name, user }), `<scene>\n${chat}\n</scene>`, signal);
+    const texts = scenes.map(x => {
+        const stats = {};
+        return { focus: x.people.join(', '), chat: transcript(x.messages, Math.floor(MAX_SOURCE / scenes.length), stats), skipped: stats.skipped };
+    }).filter(x => x.chat);
+    if (!texts.length) return '';
+    const apart = texts.length > 1;
+    const system = fill(apart ? SCENES_RECAP_SYSTEM : RECAP_SYSTEM, { focus: texts[0].focus, user });
+    const source = texts.map(x => `<scene>\n${apart ? `Present: ${x.focus}\n` : ''}${x.chat}\n</scene>`).join('\n\n');
+    const reply = await askModel(system, source, signal);
     if (!reply) throw new Error('empty reply');
-    if (!signal?.aborted) noticeSkipped(stats);
+    if (!signal?.aborted) noticeSkipped({ skipped: texts.reduce((sum, x) => sum + x.skipped, 0) });
     return reply.slice(0, MAX_NOTE);
 }
 
@@ -1291,7 +1471,7 @@ function isAbort(err) {
 }
 
 function reportAiError(err) {
-    if (isAbort(err)) return toastr.info(t('ai_cancelled'));
+    if (isAbort(err)) return canCancelAi() ? toastr.info(t('ai_cancelled')) : toastr.warning(t('ai_cancelled_late'), '', { timeOut: 10000 });
     console.warn(LOG, 'AI request failed', err);
     toastr.error(t('err_ai', { msg: String(err?.message ?? err).slice(0, 160) }));
 }
@@ -1682,43 +1862,66 @@ function preflightStart() {
 const COPY_STEPS = [20, 50, 100, 200, 500];
 
 /** 1:1 chats that were started from this multi-character card, newest first. */
-async function findPastSolo(me) {
+/** Chats of one card, as rows for buildChatList. */
+async function listChats(card, index) {
+    const chats = await postJson('/api/characters/chats', { avatar_url: card.avatar, metadata: true });
+    return (Array.isArray(chats) ? chats : []).map(chat => {
+        const file = String(chat?.file_name ?? '').replace(/\.jsonl$/i, '');
+        const st = chat?.chat_metadata?.[MODULE_NAME];
+        const time = Number(chat?.last_mes) || Date.parse(chat?.last_mes) || Number(st?.createdAt) || 0;
+        // Most names start with the card's name; the rest tells them apart.
+        const name = file.startsWith(`${card.name} - `) ? file.slice(card.name.length + 3) : file;
+        return { index, avatar: card.avatar, file, name, st, count: Number(chat?.chat_items) || 0, time, preview: plainText(chat?.mes).slice(0, 80) };
+    }).filter(x => x.file).sort((a, b) => b.time - a.time);
+}
+
+/**
+ * 1:1 chats that were started from this multi-character card, newest first.
+ * @param {string[]|null} only read just these cards (the ones that failed before)
+ * @returns {Promise<{items: any[], failed: string[]}>}
+ */
+async function findPastSolo(me, only = null) {
     const c = ctx();
     const s = getSettings();
     const names = new Set(s.knownNames[me.avatar] ?? []);
     const cards = new Set((s.soloCards[me.avatar] ?? []).map(resolveAvatar));
     const current = c.getCurrentChatId();
     const jobs = c.characters.map((ch, index) => ({ ch, index }))
-        .filter(({ ch }) => ch?.avatar && (ch.avatar === me.avatar || cards.has(ch.avatar) || names.has(ch.name)));
-    const lists = await Promise.all(jobs.map(async ({ ch, index }) => {
-        const chats = await postJson('/api/characters/chats', { avatar_url: ch.avatar, metadata: true });
-        return (Array.isArray(chats) ? chats : []).flatMap(chat => {
-            const st = chat?.chat_metadata?.[MODULE_NAME];
-            const file = String(chat?.file_name ?? '').replace(/\.jsonl$/i, '');
-            const mine = st?.mode === 'card' ? resolveAvatar(st.originAvatar) === me.avatar : st?.mode === 'focus' && ch.avatar === me.avatar;
-            if (!mine || !file || (file === current && ch.avatar === me.avatar)) return [];
-            const time = Number(chat.last_mes) || Date.parse(chat.last_mes) || Number(st.createdAt) || 0;
-            return [{ index, avatar: ch.avatar, file, isCard: st.mode === 'card', name: focusName(st) || ch.name, count: Number(chat.chat_items) || 0, time, preview: plainText(chat.mes).slice(0, 80) }];
-        });
-    }));
-    return lists.flat().sort((a, b) => b.time - a.time);
+        .filter(({ ch }) => ch?.avatar && (only ? only.includes(ch.avatar) : ch.avatar === me.avatar || cards.has(ch.avatar) || names.has(ch.name)));
+    const results = await Promise.allSettled(jobs.map(async ({ ch, index }) => (await listChats(ch, index)).flatMap(({ st, ...row }) => {
+        const mine = st?.mode === 'card' ? resolveAvatar(st.originAvatar) === me.avatar : st?.mode === 'focus' && ch.avatar === me.avatar;
+        if (!mine || (row.file === current && ch.avatar === me.avatar)) return [];
+        return [{ ...row, name: focusName(st) || ch.name, hint: t(st.mode === 'card' ? 'chip_card_hint' : 'chip_focus_hint') }];
+    })));
+    const failed = [];
+    results.forEach((r, i) => {
+        if (r.status === 'fulfilled') return;
+        console.warn(LOG, 'chats not read', jobs[i].ch.avatar, r.reason);
+        failed.push(jobs[i].ch.avatar);
+    });
+    return { items: results.flatMap(r => r.value ?? []).sort((a, b) => b.time - a.time), failed };
 }
 
-/** List of past 1:1 chats, read from the server when it is first shown. Returns { root, load, getSelected }. */
-function buildPastList(me, { onPick } = {}) {
+/**
+ * List of chats, read when it is first shown. Returns { root, load, getSelected }.
+ * @param {(only?: string[]) => Promise<any[]|{items: any[], failed: string[]}>} read
+ */
+function buildChatList(read, { onPick, emptyKey }) {
     const root = document.createElement('div');
     root.className = 'ssw-list ssw-past';
     root.setAttribute('role', 'listbox');
     let items = null;
-    let selected = -1;
+    let failed = [];
+    let selected = null;
     const select = (row) => {
-        selected = Number(row.dataset.idx);
+        selected = items[Number(row.dataset.idx)];
         root.querySelectorAll('.ssw-row').forEach(r => {
             r.classList.toggle('ssw-selected', r === row);
             r.setAttribute('aria-selected', String(r === row));
         });
     };
     root.addEventListener('click', (e) => {
+        if (e.target.closest('.ssw-more')) return load(failed);
         const row = e.target.closest('.ssw-row');
         if (row) select(row);
     });
@@ -1738,31 +1941,34 @@ function buildPastList(me, { onPick } = {}) {
         }
     });
     const empty = (key) => { root.innerHTML = `<div class="ssw-empty">${esc(t(key))}</div>`; };
-    const load = async () => {
-        if (items) return;
+    const load = async (retry = null) => {
+        if (items && !retry) return;
+        const before = items ?? [];
         items = [];
         empty('past_loading');
         try {
-            items = await findPastSolo(me);
+            const got = await read(retry);
+            failed = got.failed ?? [];
+            items = [...before, ...(got.items ?? got)].sort((a, b) => b.time - a.time);
+            if (!items.length && failed.length) throw new Error('no list could be read');
         } catch (err) {
-            console.warn(LOG, 'past 1:1 chats not read', err);
+            console.warn(LOG, 'chats not read', err);
             items = null; // showing the tab again retries
             return empty('past_error');
         }
-        if (!items.length) return empty('past_none');
+        if (!items.length) return empty(emptyKey);
         root.innerHTML = items.map((x, i) => `
-            <div class="ssw-row" role="option" tabindex="0" data-idx="${i}" aria-selected="false" title="${esc(x.file)}">
+            <div class="ssw-row${x === selected ? ' ssw-selected' : ''}" role="option" tabindex="0" data-idx="${i}" aria-selected="${x === selected}" title="${esc(x.file)}">
                 ${avatarHtml(x.avatar, x.name)}
-                <span class="ssw-row-name">${esc(x.name)}<small>${esc([t(x.isCard ? 'chip_card_hint' : 'chip_focus_hint'), t('past_count', { n: x.count }), x.time ? new Date(x.time).toLocaleString(lang(), { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''].filter(Boolean).join(' · '))}</small><small>${esc(x.preview)}</small></span>
+                <span class="ssw-row-name">${esc(x.name)}<small>${esc([x.hint, t('past_count', { n: x.count }), x.time ? new Date(x.time).toLocaleString(lang(), { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''].filter(Boolean).join(' · '))}</small><small>${esc(x.preview)}</small></span>
                 <i class="fa-solid fa-circle-check ssw-check"></i>
-            </div>`).join('');
+            </div>`).join('') + (failed.length ? `<button type="button" class="ssw-more">${esc(t('past_partial', { n: failed.length }))}</button>` : '');
     };
-    return { root, load, getSelected: () => items?.[selected] ?? null };
+    return { root, load, getSelected: () => (items?.includes(selected) ? selected : null) };
 }
 
 async function openPastSolo(item) {
-    const c = ctx();
-    await c.saveChat();
+    await saveOpenChat();
     // The list of cards may have changed while the dialog was open.
     const index = ctx().characters.findIndex(ch => ch?.avatar === item.avatar);
     if (index < 0 || !await openChatOf(index, item.file)) return toastr.error(t('err_switch'));
@@ -1780,6 +1986,7 @@ async function openStartDialog() {
     const names = Array.isArray(s.knownNames[me.avatar]) ? s.knownNames[me.avatar] : [];
     let tab = s.lastTab === 'focus' ? 'focus' : 'card';
     const total = c.chat.length;
+    const chatId = c.getCurrentChatId();
     let popup = null;
 
     const root = document.createElement('div');
@@ -1827,7 +2034,7 @@ async function openStartDialog() {
 
     const picker = buildCardPicker(cardCandidates(me.avatar), { onPick: () => popup?.completeAffirmative() });
     root.querySelector('[data-pane="card"]').appendChild(picker.root);
-    const past = buildPastList(me, { onPick: () => popup?.completeAffirmative() });
+    const past = buildChatList(only => findPastSolo(me, only), { onPick: () => popup?.completeAffirmative(), emptyKey: 'past_none' });
     root.querySelector('[data-pane="past"]').appendChild(past.root);
     const copySelect = root.querySelector('#ssw_copy');
     copySelect?.addEventListener('change', () => { copySelect.parentElement.querySelector('small').hidden = copySelect.value === '0'; });
@@ -1902,6 +2109,7 @@ async function openStartDialog() {
     // The state may have changed while the dialog was open.
     const late = preflightStart();
     if (late) return toastr.warning(late);
+    if (ctx().getCurrentChatId() !== chatId || currentCharacter()?.avatar !== me.avatar) return toastr.warning(t('err_changed'));
 
     if (tab === 'past') {
         await exclusive(() => openPastSolo(past.getSelected()));
@@ -1922,7 +2130,8 @@ async function startCardMode(soloIndex, last = 0) {
     const originFile = c.getCurrentChatId();
     if (!origin || !solo || !originFile) return toastr.warning(t('err_nochar'));
 
-    await c.saveChat();
+    ensureIds(c.chat);
+    await saveOpenChat();
     const total = ctx().chat.length;
     const copies = stripBgMarkers(structuredClone(ctx().chat));
     copies.forEach((m, i) => { m[SRC_TAG] = { i, h: hashText(m.mes) }; });
@@ -1939,6 +2148,8 @@ async function startCardMode(soloIndex, last = 0) {
         originAvatar: origin.avatar,
         originName: origin.name,
         originFile,
+        originId: ctx().chatMetadata.integrity,
+        originDigest: digestOf(ctx().chat),
         originLength: total,
         baseLength: messages.length,
         createdAt: Date.now(),
@@ -1958,25 +2169,30 @@ async function startFocusMode(name, note, cast = '') {
     const c = ctx();
     const me = currentCharacter();
     if (!me) return;
-    c.chatMetadata[MODULE_NAME] = {
+    await saveState({
         mode: 'focus',
         name: String(name).trim().slice(0, 80),
         note: String(note ?? '').slice(0, MAX_NOTE),
         cast: String(cast ?? '').slice(0, MAX_CAST),
         startIndex: c.chat.length,
         createdAt: Date.now(),
-    };
-    await c.saveMetadata();
+    });
     rememberName(me.avatar, name);
     toastr.success(t('ok_focus', { name }));
 }
 
 // ---------- 1:1 notes (profile, memory, guest, switch) ----------
 
-/** Notes and memory of a character who was in this 1:1 before, so changing back does not lose them. */
-function savedNotes(saved, name) {
-    const key = normKey(name);
-    return Object.entries(saved).find(([n]) => normKey(n) === key)?.[1] ?? { note: '', memory: '' };
+/**
+ * Takes the notes and memory of a character who was in this 1:1 before out of the store, so changing back does not
+ * lose them. "Alice" and "alice" are one character; different texts kept under both are joined, newest first.
+ */
+function takeNotes(saved, name) {
+    const names = Object.keys(saved).filter(n => normKey(n) === normKey(name)).reverse();
+    const join = (field) => [...new Set(names.map(n => String(saved[n]?.[field] ?? '').trim()).filter(Boolean))].join('\n\n');
+    const found = { note: join('note'), memory: join('memory') };
+    for (const n of names) delete saved[n];
+    return found;
 }
 
 /** Changes the 1:1 character of the open one-card chat without going back first. */
@@ -1988,19 +2204,36 @@ async function switchFocus(next) {
     const old = st.name;
     if (normKey(name) === normKey(old)) return toastr.info(t('switch_same', { name: old }));
     tagPart(st);
-    st.saved = { ...st.saved, [old]: { note: st.note ?? '', memory: st.memory ?? '' } };
-    const back = savedNotes(st.saved, name);
-    st.note = back.note;
-    st.memory = back.memory;
-    st.name = name;
-    st.cast = [...new Set([...nameList(st.cast), old])].filter(n => normKey(n) !== normKey(name)).join(', ').slice(0, MAX_CAST);
-    st.castOff = (st.castOff ?? []).filter(n => normKey(n) !== normKey(old));
-    if (normKey(st.guest) === normKey(name)) st.guest = '';
+    const saved = { ...st.saved, [old]: { note: st.note ?? '', memory: st.memory ?? '' } };
+    await saveState({
+        ...st,
+        ...takeNotes(saved, name),
+        saved,
+        name,
+        cast: [...new Set([...nameList(st.cast), old])].filter(n => normKey(n) !== normKey(name)).join(', ').slice(0, MAX_CAST),
+        castOff: (st.castOff ?? []).filter(n => normKey(n) !== normKey(old)),
+        guest: normKey(st.guest) === normKey(name) ? '' : st.guest,
+    });
     intrusion = null;
-    await ctx().saveMetadata();
     const me = currentCharacter();
     if (me) rememberName(me.avatar, name);
     toastr.success(t('ok_focus', { name }));
+}
+
+/** Adds whole lines to a note while they fit; "- " lines get a heading. */
+function appendLines(note, lines) {
+    let text = note;
+    let added = 0;
+    let headed = false;
+    for (const line of lines) {
+        const quote = line.startsWith('- ');
+        const next = text + (text ? (added ? '\n' : '\n\n') : '') + (quote && !headed ? 'Speech examples:\n' : '') + line;
+        if (next.length > MAX_NOTE) continue;
+        text = next;
+        added++;
+        headed ||= quote;
+    }
+    return { text, added };
 }
 
 async function openNotesDialog() {
@@ -2076,7 +2309,7 @@ async function openNotesDialog() {
         castInput.value = [...new Set([...nameList(castInput.value), name])].filter(n => normKey(n) !== normKey(next)).join(', ');
         saved[name] = { note: noteInput.value, memory: memoryInput.value };
         name = next;
-        const back = savedNotes(saved, name);
+        const back = takeNotes(saved, name);
         noteInput.value = back.note;
         memoryInput.value = back.memory;
         root.querySelector('.ssw-sub').textContent = t('notes_sub', { name });
@@ -2102,14 +2335,11 @@ async function openNotesDialog() {
             const style = String(member?.speech ?? '').trim().slice(0, 300);
             const address = elephantAddress(member).replace('{{user}}', ctx().name1 || 'the user');
             if (!lines.length && !style && !address) return toastr.info(t('speech_none', { name }));
-            const block = [
-                lines.length ? `Speech examples:\n${lines.map(l => `- ${l}`).join('\n')}` : '',
-                style ? `Speech: ${style}` : '',
-                address ? `${name} ${address}.` : '',
-            ].filter(Boolean).join('\n');
-            noteInput.value = (noteInput.value.trim() ? `${noteInput.value.trim()}\n\n` : '') + block;
-            noteInput.value = noteInput.value.slice(0, MAX_NOTE);
-            toastr.success(t('ok_speech', { n: lines.length + (style ? 1 : 0) + (address ? 1 : 0) }));
+            const add = [style ? `Speech: ${style}` : '', address ? `${name} ${address}.` : '', ...lines.map(l => `- ${l}`)].filter(Boolean);
+            const { text, added } = appendLines(noteInput.value.trim(), add);
+            noteInput.value = text;
+            if (added) toastr.success(t('ok_speech', { n: added }));
+            if (added < add.length) toastr.warning(t('warn_speech_cut', { n: add.length - added, max: MAX_NOTE }), '', { timeOut: 10000 });
         } catch (err) {
             reportAiError(err);
         }
@@ -2127,7 +2357,15 @@ async function openNotesDialog() {
         cancelButton: t('btn_cancel'),
         // A name that was typed but not switched to would be dropped without a word.
         onClosing: (p) => {
-            if (p.result !== c.POPUP_RESULT.AFFIRMATIVE || !nameInput) return true;
+            if (p.result !== c.POPUP_RESULT.AFFIRMATIVE) return true;
+            // Joined notes can be longer than a note may be; the user decides what goes.
+            const long = [noteInput, memoryInput].find(x => x.value.length > MAX_NOTE);
+            if (long) {
+                toastr.warning(t('err_note_long', { n: long.value.length, max: MAX_NOTE }));
+                long.focus();
+                return false;
+            }
+            if (!nameInput) return true;
             const typed = nameInput.value.trim();
             if (typed === name) return true;
             toastr.warning(typed ? t('err_switch_first', { next: typed, name }) : t('err_noname'));
@@ -2142,6 +2380,8 @@ async function openNotesDialog() {
     // The chat may have changed while the popup was open.
     const now = getState();
     if (!now || ctx().getCurrentChatId() !== chatId || now.mode !== st.mode) return toastr.warning(t('err_changed'));
+    // Messages so far belong to the character and guest who were there.
+    tagPart(now);
     const guest = guestInput.value.trim().slice(0, 80);
     now.guest = guest && guest !== name ? guest : '';
     now.note = noteInput.value.slice(0, MAX_NOTE);
@@ -2149,17 +2389,21 @@ async function openNotesDialog() {
     now.cast = castInput.value.slice(0, MAX_CAST);
     const kept = new Set(nameList(now.cast).map(normKey));
     now.castOff = [...new Set([...(Array.isArray(now.castOff) ? now.castOff : []), ...shownCast])].filter(n => !kept.has(normKey(n)) && normKey(n) !== normKey(name)).slice(0, 100);
+    if (isFocus) now.saved = saved;
     if (isFocus && name !== now.name) {
-        tagPart(now);
-        now.saved = saved;
         now.name = name.slice(0, 80);
         const me = currentCharacter();
         if (me) rememberName(me.avatar, now.name);
     }
     intrusion = null;
-    await ctx().saveMetadata();
     refreshAll();
-    toastr.success(t('ok_notes'));
+    try {
+        await saveOpenChat();
+        toastr.success(t('ok_notes'));
+    } catch (err) {
+        console.error(LOG, err);
+        toastr.error(t('err_notes_save'), '', { timeOut: 15000 });
+    }
 }
 
 // ---------- back ----------
@@ -2174,8 +2418,9 @@ async function openBackDialog() {
 
     const isCard = st.mode === 'card';
     const name = isCard ? st.soloName : st.name;
-    const base = Number(isCard ? st.baseLength : st.startIndex);
-    const newCount = Math.max(0, c.chat.length - (Number.isFinite(base) ? base : c.chat.length));
+    const start = startOf(st);
+    const newCount = start < 0 ? 0 : c.chat.length - start;
+    const samePlace = placeGuard(st);
     const A = c.POPUP_RESULT.CUSTOM1;
     const B = c.POPUP_RESULT.CUSTOM2;
     const RETURN = c.POPUP_RESULT.CUSTOM3;
@@ -2248,8 +2493,15 @@ async function openBackDialog() {
     const popup = makePopup(root, c.POPUP_TYPE.TEXT, { okButton: false, cancelButton: t('btn_cancel'), defaultResult: c.POPUP_RESULT.CANCELLED });
     root.querySelectorAll('.ssw-option').forEach(btn => btn.addEventListener('click', () => popup.complete(Number(btn.dataset.result))));
     const result = await popup.show();
-    if (result === RETURN && archived) return exclusive(() => returnFromArchive(st));
-    if (result !== A && result !== B) return;
+    if (result !== A && result !== B && result !== RETURN) return;
+    // The chat may change while a dialog is open or the AI is writing the summary.
+    const ready = () => {
+        const why = samePlace() ? busyReason() : t('err_changed');
+        if (why) toastr.warning(why);
+        return !why;
+    };
+    if (!ready()) return;
+    if (result === RETURN) return exclusive(() => returnFromArchive(getState()));
     const applyChanges = result === A && !!root.querySelector('#ssw_edits')?.checked;
     const moveNotes = root.querySelector('#ssw_notes_move')?.checked ? newNotes : [];
     const wantRecap = !!root.querySelector('#ssw_recap')?.checked;
@@ -2257,6 +2509,7 @@ async function openBackDialog() {
     const keepInElephant = wantRecap && result === B && !!root.querySelector('#ssw_elephant')?.checked;
     // Merging into or trimming a chat while 코끼리를 생각하지마 writes the same chat file could lose one side's change.
     const writesFiles = isCard ? result === A : result === B;
+    if (writesFiles && start < 0) return toastr.error(t('err_no_start'), '', { timeOut: 10000 });
     const elephantFirst = () => {
         const why = writesFiles ? elephantWait() : '';
         if (why) toastr.warning(why);
@@ -2267,40 +2520,103 @@ async function openBackDialog() {
     // Summary of the 1:1 part for the group (only when the user ticked it). Runs before the screen is locked.
     const getRecap = async () => {
         if (!wantRecap) return '';
-        const from = Number.isFinite(base) ? Math.max(0, base) : ctx().chat.length;
-        try {
-            return await withProgressPopup(t('recap_working'), signal => makeRecap(name, ctx().chat.slice(from), signal));
-        } catch (err) {
-            reportAiError(err);
-            if (isAbort(err)) return null; // cancelled: stay in the 1:1 chat
-            return '';
+        for (;;) {
+            try {
+                return await withProgressPopup(t('recap_working'), signal => makeRecap(scenesOf(st), signal));
+            } catch (err) {
+                reportAiError(err);
+                if (isAbort(err)) return null; // cancelled: stay in the 1:1 chat
+            }
+            const choice = await askRecapFailed();
+            if (choice !== 'retry') return choice;
+            if (!ready()) return null;
         }
     };
 
     if (isCard) {
-        // Ask about a renamed or missing multi-bot card before the screen is locked for copying.
-        let originIndex = findOriginIndex(st);
-        if (originIndex < 0) {
-            toastr.warning(t('err_origin_missing'));
-            originIndex = await pickOriginCard(st);
-            if (originIndex < 0) return;
+        // Ask about the multi-bot chat before the screen is locked for copying.
+        let origin = null;
+        try {
+            origin = await findOrigin(st);
+            if (!origin) {
+                toastr.warning(t('err_origin_missing'));
+                origin = await pickOrigin(st);
+                if (!origin) return;
+            }
+        } catch (err) {
+            console.error(LOG, err);
+            return toastr.error(t('err_switch'));
         }
+        if (result === A && newCount > 0 && originChanged(st, origin)) {
+            const ok = await ctx().Popup.show.confirm(t('origin_changed_title'), t('origin_changed', { a: Number(st.originLength) || 0, b: origin.others.length }));
+            if (!ok) return;
+        }
+        if (!ready()) return;
         const recap = await getRecap();
-        if (recap === null || !elephantFirst()) return;
-        await exclusive(() => backFromCard(st, originIndex, { merge: result === A, recap, keepInElephant, applyChanges, moveNotes }));
+        if (recap === null || !ready() || !elephantFirst()) return;
+        await exclusive(() => backFromCard(getState(), origin, { merge: result === A, recap, keepInElephant, applyChanges, moveNotes }));
     } else if (result === A) {
         const recap = await getRecap();
-        if (recap === null) return;
-        await exclusive(() => backFromFocusStay(st, recap));
+        if (recap === null || !ready()) return;
+        await exclusive(() => backFromFocusStay(getState(), recap));
     } else {
         if (newCount > 0) {
             const ok = await ctx().Popup.show.confirm(t('opt_split'), t('confirm_split', { n: newCount }));
-            if (!ok) return;
+            if (!ok || !ready()) return;
         }
         const recap = await getRecap();
-        if (recap === null || !elephantFirst()) return;
-        await exclusive(() => backFromFocusSplit(st, recap, keepInElephant));
+        if (recap === null || !ready() || !elephantFirst()) return;
+        await exclusive(() => backFromFocusSplit(getState(), recap, keepInElephant));
     }
+}
+
+/** Whether the multi-bot chat is different from when this 1:1 was copied or last merged. */
+function originChanged(st, origin) {
+    return origin.others.length !== Number(st.originLength) || (!!st.originDigest && digestOf(origin.others) !== st.originDigest);
+}
+
+/** Lets the user show which card and chat this 1:1 came from. Returns the same as findOrigin. */
+async function pickOrigin(st) {
+    const index = await pickOriginCard(st);
+    const card = ctx().characters[index];
+    if (!card) return null;
+    let popup = null;
+    const list = buildChatList(() => listChats(card, index), { onPick: () => popup?.completeAffirmative(), emptyKey: 'pick_chat_none' });
+    const root = document.createElement('div');
+    root.className = 'ssw';
+    root.innerHTML = `
+        <div class="ssw-head">${avatarHtml(card.avatar, card.name, 'ssw-head-avatar')}
+            <div class="ssw-head-text"><div class="ssw-title">${esc(t('pick_chat_title'))}</div><div class="ssw-sub">${esc(card.name)}</div></div></div>
+        <p class="ssw-desc">${esc(t('pick_chat_desc', { file: st.originFile }))}</p>`;
+    root.appendChild(list.root);
+    list.load();
+    const c = ctx();
+    popup = makePopup(root, c.POPUP_TYPE.CONFIRM, {
+        okButton: t('btn_pick_chat'),
+        cancelButton: t('btn_cancel'),
+        onClosing: (p) => p.result !== c.POPUP_RESULT.AFFIRMATIVE || !!list.getSelected(),
+    });
+    if (await popup.show() !== c.POPUP_RESULT.AFFIRMATIVE) return null;
+    const { file } = list.getSelected();
+    const now = ctx().characters.findIndex(ch => ch?.avatar === card.avatar);
+    const data = now >= 0 ? await fetchChatFile(card, file) : null;
+    if (!data) throw new Error('the picked chat could not be read');
+    return originInfo(now, file, data);
+}
+
+/** After a failed summary: 'retry', '' to go back without one, or null to stay. */
+async function askRecapFailed() {
+    const c = ctx();
+    const root = document.createElement('div');
+    root.className = 'ssw';
+    root.innerHTML = `<div class="ssw-title">${esc(t('recap_failed'))}</div><p class="ssw-desc">${esc(t('recap_failed_desc'))}</p>`;
+    const result = await makePopup(root, c.POPUP_TYPE.TEXT, {
+        okButton: t('btn_retry'),
+        cancelButton: t('btn_cancel'),
+        customButtons: [{ text: t('btn_no_recap'), result: c.POPUP_RESULT.CUSTOM1 }],
+    }).show();
+    if (result === c.POPUP_RESULT.AFFIRMATIVE) return 'retry';
+    return result === c.POPUP_RESULT.CUSTOM1 ? '' : null;
 }
 
 /** Asks the user to pick the multi-bot card when it was renamed or cannot be matched. */
@@ -2327,81 +2643,95 @@ async function pickOriginCard(st) {
 
 /** Opens the chat an archived 1:1 part was taken from; the archive stays as it is. */
 async function returnFromArchive(st) {
-    const c = ctx();
     const me = currentCharacter();
-    await c.saveChat();
+    await saveOpenChat();
     for (const file of chatFileCandidates([me.avatar], st.archivedFrom)) {
-        if (!await fetchChatFile(me, file)) continue;
-        if (!await openChatOf(Number(c.characterId), file)) return toastr.error(t('err_switch'));
+        const data = await fetchChatFile(me, file);
+        if (!data || (st.archivedId && data.header?.chat_metadata?.integrity !== st.archivedId)) continue;
+        if (!await openChatOf(Number(ctx().characterId), file)) return toastr.error(t('err_switch'));
         return toastr.success(t('ok_kept'));
     }
     toastr.error(t('err_origin_file'));
 }
 
-async function backFromCard(st, originIndex, { merge = false, recap = '', keepInElephant = false, applyChanges = false, moveNotes = [] } = {}) {
-    const c = ctx();
-    const origin = c.characters[originIndex];
-    if (!origin) return toastr.error(t('err_switch'));
-
-    await c.saveChat();
-    let originFile = '';
-    let file = null;
-    for (const candidate of chatFileCandidates([st.originAvatar, origin.avatar], st.originFile)) {
-        file = await fetchChatFile(origin, candidate);
-        if (file) {
-            originFile = candidate;
-            break;
-        }
+/** @param {{index: number, avatar: string, file: string, id?: string, digest: string}} origin from findOrigin */
+async function backFromCard(st, origin, { merge = false, recap = '', keepInElephant = false, applyChanges = false, moveNotes = [] } = {}) {
+    const samePlace = placeGuard(st);
+    const start = startOf(st);
+    if (merge && start < 0) return toastr.error(t('err_no_start'));
+    if (merge) {
+        ensureIds(ctx().chat, start);
+        tagPart(st);
     }
+    const scenes = scenesOf(st);
+    // The ids have to be in the file before the merge, so a second try after a failure knows what is there already.
+    await saveOpenChat();
+
+    const card = ctx().characters[origin.index];
+    const file = card?.avatar === origin.avatar ? await fetchChatFile(card, origin.file) : null;
     if (!file) return toastr.error(t('err_origin_file'));
+    // The chat that was checked or picked may have changed since.
+    if (file.header?.chat_metadata?.integrity !== origin.id || (merge && digestOf(file.messages) !== origin.digest) || !samePlace()) return toastr.warning(t('err_changed'));
 
     let merged = 0;
     let changed = [];
     if (merge) {
-        const base = Math.max(0, Number(st.baseLength) || 0);
-        const newMessages = withAvatar(showSummarized(stripBgMarkers(structuredClone(ctx().chat.slice(base)))), st.soloAvatar ?? currentCharacter()?.avatar);
-        for (const m of newMessages) {
-            delete m[SRC_TAG];
-            m[PART_TAG] = partOf(st);
-        }
+        const mine = ctx().chat.slice(start);
+        const there = new Set(file.messages.map(m => m?.[MSG_ID]).filter(Boolean));
+        const newMessages = withAvatar(showSummarized(stripBgMarkers(structuredClone(mine.filter(m => !there.has(m[MSG_ID]))))), st.soloAvatar ?? currentCharacter()?.avatar);
+        for (const m of newMessages) delete m[SRC_TAG];
         if (applyChanges) {
             const edited = editedEarlier(st);
             changed = applyEdits(file.messages, edited);
-            if (changed.length < edited.length) toastr.warning(t('warn_edits_skipped', { n: edited.length - changed.length }));
+            const skipped = edited.filter(m => !changed.some(x => x.m === m));
+            if (skipped.length) {
+                const list = skipped.slice(0, 3).map(m => `"${plainText(m.mes).slice(0, 60)}"`).join(', ');
+                toastr.warning(t('warn_edits_skipped', { n: skipped.length, list }), '', { timeOut: 20000 });
+            }
         }
-        if (newMessages.length > 0 || changed.length > 0) {
-            if (newMessages.length && file.messages.length !== Number(st.originLength)) toastr.warning(t('warn_origin_changed'));
+        if (mine.length > 0 || changed.length > 0) {
             const all = [...file.messages, ...newMessages];
-            await saveChatFile(origin, originFile, file.header, all);
-            merged = newMessages.length;
+            if (newMessages.length > 0 || changed.length > 0) await saveChatFile(card, origin.file, file.header, all);
+            merged = mine.length;
             for (const { m, i } of changed) m[SRC_TAG] = { i, h: hashText(m.mes) };
-            ctx().chat.slice(base).forEach((m, k) => {
-                m[SRC_TAG] = { i: file.messages.length + k, h: hashText(m.mes) };
-                m[PART_TAG] = partOf(st);
-            });
-            // Remember what was merged so a second merge does not duplicate messages.
-            ctx().chatMetadata[MODULE_NAME] = {
-                ...st,
-                originAvatar: origin.avatar,
-                originName: origin.name,
-                originFile,
-                baseLength: ctx().chat.length,
-                originLength: all.length,
-                mergedAt: Date.now(),
-            };
-            await ctx().saveMetadata();
+            const places = new Map(all.map((m, i) => [m?.[MSG_ID], i]));
+            for (const m of mine) {
+                const i = places.get(m[MSG_ID]);
+                m[SRC_TAG] = { i, h: hashText(all[i].mes) };
+            }
+            // Remember what was merged so a second merge only adds newer messages.
+            try {
+                await saveState({
+                    ...st,
+                    originAvatar: card.avatar,
+                    originName: card.name,
+                    originFile: origin.file,
+                    originId: origin.id,
+                    originDigest: digestOf(all),
+                    baseLength: ctx().chat.length,
+                    originLength: all.length,
+                    mergedAt: Date.now(),
+                });
+            } catch (err) {
+                console.error(LOG, err);
+                return toastr.error(t('err_checkpoint'), '', { timeOut: 15000 });
+            }
         }
     }
 
-    if (!await openChatOf(originIndex, originFile)) return toastr.error(t('err_switch'));
+    if (!await openChatOf(origin.index, origin.file)) return toastr.error(t('err_switch'));
     // The group only needs the re-entry note when it can see the 1:1 part (merged) or gets its summary.
-    const reentry = (merged || recap) ? makeReentry(st.soloName, recap) : null;
+    const reentry = (merged || recap) ? makeReentry(scenes, recap) : null;
     if (reentry && !getState()) {
-        ctx().chatMetadata[MODULE_NAME] = reentry;
-        await ctx().saveMetadata();
+        try {
+            await saveState(reentry);
+        } catch (err) {
+            console.error(LOG, err);
+            toastr.warning(t('warn_reentry'));
+        }
         refreshAll();
     }
-    if (!merge && keepInElephant && recap && await rememberInElephant(st.soloName, recap)) toastr.success(t('ok_elephant_note'));
+    if (!merge && keepInElephant && recap && await rememberInElephant(peopleIn(scenes), recap)) toastr.success(t('ok_elephant_note'));
     if (moveNotes.length) {
         let moved = 0;
         const here = new Set(elephantNotes().map(hashText));
@@ -2417,47 +2747,57 @@ async function backFromCard(st, originIndex, { merge = false, recap = '', keepIn
 }
 
 async function backFromFocusStay(st, recap = '') {
-    const c = ctx();
-    const hadScene = c.chat.length > (Number(st?.startIndex) || 0);
     tagPart(st);
-    const reentry = hadScene ? makeReentry(st?.name, recap) : null;
-    if (reentry) c.chatMetadata[MODULE_NAME] = reentry;
-    else delete c.chatMetadata[MODULE_NAME];
-    await c.saveMetadata();
+    await saveState(makeReentry(scenesOf(st), recap));
     toastr.success(t('ok_stay'));
 }
 
 async function backFromFocusSplit(st, recap = '', keepInElephant = false) {
-    const c = ctx();
     const me = currentCharacter();
     if (!me) return;
+    const start = startOf(st);
+    if (start < 0) return toastr.error(t('err_no_start'));
+    const samePlace = placeGuard(st);
+    const scenes = scenesOf(st);
+    tagPart(st);
+    await saveOpenChat();
 
-    await c.saveChat();
-    const chat = ctx().chat;
-    const start = Math.min(chat.length, Math.max(0, Number(st.startIndex) || 0));
-    let archiveName = '';
-
-    if (chat.length > start) {
-        // The archive keeps the full history so it can be continued later, still in 1:1 mode.
-        const meta = copyMetadataFrom(ctx().chatMetadata, true);
-        meta[MODULE_NAME] = { ...st, archivedFrom: c.getCurrentChatId() };
-        archiveName = newFileName(me.name, `1on1 ${st.name}`);
-        await saveChatFile(me, archiveName, makeHeader(meta), stripBgMarkers(structuredClone(chat)));
-
-        chat.splice(start);
+    const { chat, chatMetadata } = ctx();
+    const chatId = ctx().getCurrentChatId();
+    if (chat.length <= start) {
+        await saveState(null);
+        return toastr.success(t('ok_stay'));
     }
 
-    const reentry = archiveName && recap ? makeReentry(st.name, recap) : null;
-    if (reentry) ctx().chatMetadata[MODULE_NAME] = reentry;
-    else delete ctx().chatMetadata[MODULE_NAME];
-    await ctx().saveChat();
-    if (archiveName) {
-        // Same signal ST sends after deleting messages, so memory/tracker extensions can catch up.
-        await ctx().eventSource.emit(events().MESSAGE_DELETED, ctx().chat.length);
+    // The archive keeps the full history so it can be continued later, still in 1:1 mode.
+    const total = chat.length;
+    const meta = copyMetadataFrom(chatMetadata, true);
+    meta[MODULE_NAME] = { ...st, archivedFrom: chatId, archivedId: chatMetadata.integrity };
+    const archiveName = newFileName(me.name, `1on1 ${st.name}`);
+    await saveChatFile(me, archiveName, makeHeader(meta), stripBgMarkers(structuredClone(chat)));
+
+    // The shorter chat is written to the file first; the open chat only changes when that worked.
+    const reentry = recap ? makeReentry(scenes, recap) : null;
+    const rest = structuredClone(chatMetadata);
+    delete rest[MODULE_NAME];
+    if (reentry) rest[MODULE_NAME] = reentry;
+    try {
+        if (!samePlace() || ctx().chat.length !== total) throw new Error('the chat changed');
+        await saveChatFile(me, chatId, makeHeader(rest), structuredClone(chat.slice(0, start)));
+    } catch (err) {
+        console.error(LOG, err);
+        return toastr.error(t('err_split_trim', { file: archiveName }), '', {
+            timeOut: 30000,
+            onclick: () => exclusive(() => openPastSolo({ avatar: me.avatar, file: archiveName, name: st.name })),
+        });
     }
+    chat.splice(start);
+    putState(reentry);
+    // Same signal ST sends after deleting messages, so memory/tracker extensions can catch up.
+    await ctx().eventSource.emit(events().MESSAGE_DELETED, chat.length);
     await ctx().reloadCurrentChat();
-    if (archiveName && keepInElephant && recap && await rememberInElephant(st.name, recap)) toastr.success(t('ok_elephant_note'));
-    toastr.success(archiveName ? t('ok_split', { file: archiveName }) : t('ok_stay'));
+    if (keepInElephant && recap && await rememberInElephant(peopleIn(scenes), recap)) toastr.success(t('ok_elephant_note'));
+    toastr.success(t('ok_split', { file: archiveName }));
 }
 
 // ---------- settings panel, wand menu, commands ----------
@@ -2741,10 +3081,23 @@ function onCharacterRenamed(oldAvatar, newAvatar) {
         s.soloCards[newAvatar] = s.soloCards[oldAvatar];
         delete s.soloCards[oldAvatar];
     }
-    s.avatarAliases[oldAvatar] = newAvatar;
-    delete s.avatarAliases[newAvatar];
+    addAlias(s.avatarAliases, oldAvatar, newAvatar);
+    // Renames of its chat files are noted under the card's file name.
+    for (const [key, file] of Object.entries(s.chatAliases)) {
+        if (!key.startsWith(`${oldAvatar}\n`)) continue;
+        delete s.chatAliases[key];
+        s.chatAliases[newAvatar + key.slice(oldAvatar.length)] = file;
+    }
     trimAliases(s.avatarAliases);
     ctx().saveSettingsDebounced();
+}
+
+/** Notes a rename; older names then lead straight to the newest one. The prefix keeps chats of different cards apart. */
+function addAlias(map, from, to, prefix = '') {
+    for (const key of Object.keys(map)) if (map[key] === from && key.startsWith(prefix)) map[key] = to;
+    delete map[prefix + from]; // noted again below, as the newest
+    map[prefix + from] = to;
+    delete map[prefix + to];
 }
 
 function trimAliases(map) {
@@ -2760,8 +3113,7 @@ function onChatRenamed(data) {
     const newFile = strip(data.newFileName).trim();
     if (!oldFile || !newFile || oldFile === newFile) return;
     const s = getSettings();
-    s.chatAliases[chatAliasKey(data.avatarId, oldFile)] = newFile;
-    delete s.chatAliases[chatAliasKey(data.avatarId, newFile)];
+    addAlias(s.chatAliases, oldFile, newFile, chatAliasKey(data.avatarId, ''));
     trimAliases(s.chatAliases);
     ctx().saveSettingsDebounced();
 }

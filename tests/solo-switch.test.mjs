@@ -6,7 +6,7 @@ import { STRINGS } from './strings.mjs';
 import { context, load } from './load.mjs';
 
 const ssw = await load(['t', 'josa', 'findIntruder', 'castNames', 'applyEdits', 'hashText', 'pickLore', 'showSummarized', 'withAvatar',
-    'getState', 'trackEarlierMessages', 'onMessagesDeleted', 'chatFileCandidates', 'getSettings', 'splitCast', 'SRC_TAG', 'savedNotes']);
+    'getState', 'trackEarlierMessages', 'onMessagesDeleted', 'chatFileCandidates', 'getSettings', 'splitCast', 'SRC_TAG']);
 const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 
 test('all languages have the same texts and placeholders', () => {
